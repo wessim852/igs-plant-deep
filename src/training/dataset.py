@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import csv
+import json
+import warnings
+from pathlib import Path
+
+import cv2
+import pandas as pd
+import torch
+from PIL import Image, UnidentifiedImageError
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+from preprocessing import get_transforms
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CLASSES = ["tomato", "potato", "pepper", "grapevine", "citrus", "olive", "wheat", "fig"]
+CLASS_TO_IDX = {label: index for index, label in enumerate(CLASSES)}
+
+Image.MAX_IMAGE_PIXELS = None
+warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+
+
+class PlantDataset(Dataset):
+    def __init__(self, csv_path: Path, transform=None, verify_images: bool = True):
+        self.csv_path = Path(csv_path)
+        self.transform = transform
+        frame = pd.read_csv(self.csv_path, low_memory=False)
+        rows = frame.to_dict("records")
+        self.rows = []
+        for row in rows:
+            path = ROOT / str(row["local_path"])
+            if not path.exists() or row["train_label"] not in CLASS_TO_IDX:
+                print(f"skip missing/unknown: {path}")
+                continue
+            if verify_images and not is_valid_image(path):
+                print(f"skip corrupt: {path}")
+                continue
+            self.rows.append(row)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        row = self.rows[index]
+        path = ROOT / str(row["local_path"])
+        image = cv2.imread(str(path))
+        if image is None:
+            raise RuntimeError(f"failed to read verified image: {path}")
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        if self.transform:
+            image = self.transform(image=image)["image"]
+        target = torch.tensor(CLASS_TO_IDX[row["train_label"]], dtype=torch.long)
+        return image, target
+
+    def sample_weights(self):
+        return torch.DoubleTensor([float(row.get("sample_weight", 1.0) or 1.0) for row in self.rows])
+
+
+def is_valid_image(path: Path) -> bool:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        return True
+    except (OSError, UnidentifiedImageError):
+        return False
+
+
+def save_label_encoder(path: Path) -> dict[str, int]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(CLASS_TO_IDX, indent=2) + "\n")
+    return CLASS_TO_IDX
+
+
+def assert_no_overlap(*csv_paths: Path) -> None:
+    seen = {}
+    for csv_path in csv_paths:
+        split = csv_path.stem
+        with csv_path.open(newline="", encoding="utf-8") as file:
+            for row in csv.DictReader(file):
+                group = f"{row.get('source', '')}:{row.get('source_record_id') or row.get('observation_id') or row.get('local_path')}"
+                previous = seen.setdefault(group, split)
+                if previous != split:
+                    raise RuntimeError(f"group overlap: {group} in {previous} and {split}")
+
+
+def build_dataloaders(splits_dir: Path, batch_size: int, num_workers: int, output_dir: Path | None = None):
+    splits_dir = Path(splits_dir)
+    train_csv = splits_dir / "train.csv"
+    val_csv = splits_dir / "val.csv"
+    test_csv = splits_dir / "test.csv"
+    assert_no_overlap(train_csv, val_csv, test_csv)
+
+    train_ds = PlantDataset(train_csv, get_transforms("train"))
+    val_ds = PlantDataset(val_csv, get_transforms("val"))
+    test_ds = PlantDataset(test_csv, get_transforms("test"))
+    if output_dir:
+        save_label_encoder(Path(output_dir) / "label_encoder.json")
+
+    sampler = WeightedRandomSampler(train_ds.sample_weights(), num_samples=len(train_ds), replacement=True)
+    common = {"batch_size": batch_size, "num_workers": num_workers, "pin_memory": torch.cuda.is_available()}
+    train_loader = DataLoader(train_ds, sampler=sampler, **common)
+    val_loader = DataLoader(val_ds, shuffle=False, **common)
+    test_loader = DataLoader(test_ds, shuffle=False, **common)
+    return train_loader, val_loader, test_loader, CLASS_TO_IDX
