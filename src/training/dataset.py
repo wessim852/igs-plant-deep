@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 import warnings
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from preprocessing import get_transforms
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CLASSES = ["tomato", "potato", "pepper", "grapevine", "citrus", "olive", "wheat", "fig"]
+sys.path.insert(0, str(ROOT / "src" / "data"))
+from labels import CLASSES
+
 CLASS_TO_IDX = {label: index for index, label in enumerate(CLASSES)}
 
 Image.MAX_IMAGE_PIXELS = None
@@ -85,7 +88,12 @@ def assert_no_overlap(*csv_paths: Path) -> None:
                     raise RuntimeError(f"group overlap: {group} in {previous} and {split}")
 
 
-def build_dataloaders(splits_dir: Path, batch_size: int, num_workers: int, output_dir: Path | None = None):
+def build_dataloaders(
+    splits_dir: Path,
+    batch_size: int,
+    num_workers: int,
+    output_dir: Path | None = None,
+):
     splits_dir = Path(splits_dir)
     train_csv = splits_dir / "train.csv"
     val_csv = splits_dir / "val.csv"

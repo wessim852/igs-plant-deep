@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 
@@ -24,8 +27,6 @@ def get_transforms(split: str):
                 A.HorizontalFlip(p=0.5),
                 A.Rotate(limit=15, p=0.3),
                 A.RandomBrightnessContrast(p=0.3),
-                A.HueSaturationValue(p=0.2),
-                A.GaussianBlur(p=0.1),
             ]
         )
     base.extend([A.Normalize(mean=MEAN, std=STD), ToTensorV2()])

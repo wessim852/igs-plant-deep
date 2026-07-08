@@ -15,6 +15,7 @@ dataset/
 metadata/
 .agents/
 .codex/
+.lavish/
 .uv-cache/
 .ipynb_checkpoints/
 notebook/
@@ -23,4 +24,5 @@ tt/
 RESULTS.md
 src/download-allsources.py
 src/download_remaining.py
+src/data/download_*.py
 src/fig-leaf.py
