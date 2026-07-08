@@ -118,6 +118,11 @@ def save_checkpoint(path: Path, model, class_to_idx, val_macro_f1: float, args) 
     )
 
 
+def load_model_state(path: Path, model, device) -> None:
+    checkpoint = torch.load(path, map_location=device)
+    model.load_state_dict(checkpoint["model"])
+
+
 def train_stage(stage, epochs, model, train_loader, val_loader, criterion, optimizer, scheduler, device, args, class_to_idx, best_f1):
     metrics = []
     for epoch in range(1, epochs + 1):
@@ -285,10 +290,12 @@ def main() -> None:
 
     (args.output_dir / "metrics.json").write_text(json.dumps(all_metrics, indent=2) + "\n")
     save_metric_curves(all_metrics, args.output_dir)
+    checkpoint_path = args.output_dir / "checkpoints" / "best_model.pt"
+    load_model_state(checkpoint_path, model, device)
     save_final_classification_report(model, val_loader, "val", class_to_idx, device, args.output_dir, args.max_batches)
     save_final_classification_report(model, test_loader, "test", class_to_idx, device, args.output_dir, args.max_batches)
     print(f"best val macro F1: {best_f1:.4f}")
-    print(f"checkpoint: {args.output_dir / 'checkpoints' / 'best_model.pt'}")
+    print(f"checkpoint: {checkpoint_path}")
 
 
 if __name__ == "__main__":
