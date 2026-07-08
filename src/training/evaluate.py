@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import defaultdict
 from pathlib import Path, PosixPath
 
+os.environ.setdefault("MPLCONFIGDIR", "/tmp")
 import matplotlib
 
 matplotlib.use("Agg")
@@ -50,15 +52,25 @@ def load_checkpoint(path: Path, device: torch.device):
     return model, class_to_idx
 
 
+def top3_predictions(logits) -> list[list[int]]:
+    k = min(3, logits.size(1))
+    return logits.topk(k, dim=1).indices.cpu().tolist()
+
+
 @torch.inference_mode()
-def predict(model, loader, device: torch.device, desc: str):
+def predict(model, loader, device: torch.device, desc: str, max_batches: int | None = None):
     predictions = []
+    top3 = []
     targets = []
-    for images, labels in tqdm(loader, desc=desc, leave=False):
+    total = min(len(loader), max_batches) if max_batches else len(loader)
+    for batch_index, (images, labels) in enumerate(tqdm(loader, desc=desc, total=total, leave=False)):
+        if max_batches is not None and batch_index >= max_batches:
+            break
         logits = model(images.to(device, non_blocking=True))
         predictions.extend(logits.argmax(dim=1).cpu().tolist())
+        top3.extend(top3_predictions(logits))
         targets.extend(labels.tolist())
-    return targets, predictions
+    return targets, predictions, top3
 
 
 def split_path(output_dir: Path, split: str, name: str) -> Path:
@@ -67,7 +79,8 @@ def split_path(output_dir: Path, split: str, name: str) -> Path:
 
 def save_confusion_matrix(output_dir: Path, split: str, matrix, labels: list[str]) -> None:
     pd.DataFrame(matrix, index=labels, columns=labels).to_csv(split_path(output_dir, split, "confusion_matrix.csv"))
-    plt.figure(figsize=(10, 8))
+    size = max(10, min(22, len(labels) * 0.42))
+    plt.figure(figsize=(size, size))
     sns.heatmap(matrix, annot=True, fmt="d", cmap="Blues", xticklabels=labels, yticklabels=labels, square=True)
     plt.xlabel("Predicted")
     plt.ylabel("True")
@@ -81,12 +94,41 @@ def save_classification_report(output_dir: Path, split: str, report: dict, label
     frame = pd.DataFrame(report).transpose()
     frame.to_csv(split_path(output_dir, split, "classification_report.csv"))
     plot_frame = frame.loc[labels, ["precision", "recall", "f1-score"]]
-    plt.figure(figsize=(9, 6))
+    plt.figure(figsize=(9, max(8, len(labels) * 0.28)))
     sns.heatmap(plot_frame, annot=True, fmt=".3f", cmap="Greens", vmin=0, vmax=1)
     plt.title(f"{split} classification report")
     plt.tight_layout()
     plt.savefig(split_path(output_dir, split, "classification_report.png"), dpi=150)
     plt.close()
+
+
+def top3_accuracy(targets: list[int], top3: list[list[int]]) -> float:
+    if not targets:
+        return 0.0
+    return sum(target in guesses for target, guesses in zip(targets, top3)) / len(targets)
+
+
+def source_metrics(rows: list[dict], targets: list[int], predictions: list[int], top3: list[list[int]], split: str, output_dir: Path) -> list[dict]:
+    grouped = defaultdict(list)
+    for index, row in enumerate(rows):
+        grouped[str(row.get("source", ""))].append(index)
+    table = []
+    for source, indexes in sorted(grouped.items()):
+        y_true = [targets[index] for index in indexes]
+        y_pred = [predictions[index] for index in indexes]
+        guesses = [top3[index] for index in indexes]
+        table.append(
+            {
+                "split": split,
+                "source": source,
+                "images": len(indexes),
+                "accuracy": accuracy_score(y_true, y_pred),
+                "top3_accuracy": top3_accuracy(y_true, guesses),
+                "macro_f1": f1_score(y_true, y_pred, average="macro", zero_division=0),
+            }
+        )
+    pd.DataFrame(table).to_csv(split_path(output_dir, split, "source_metrics.csv"), index=False)
+    return table
 
 
 def phenology_table(rows: list[dict], targets: list[int], predictions: list[int], idx_to_class: dict[int, str]):
@@ -111,6 +153,7 @@ def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[di
         "# Whole-Plant Classifier Results",
         "",
         f"- Test accuracy: `{metrics['accuracy']:.4f}`",
+        f"- Test Top-3 accuracy: `{metrics['top3_accuracy']:.4f}`",
         f"- Test macro F1: `{metrics['macro_f1']:.4f}`",
         f"- Test weighted F1: `{metrics['weighted_f1']:.4f}`",
         "",
@@ -130,10 +173,12 @@ def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[di
 def evaluate_split(model, split: str, csv_path: Path, labels: list[str], device: torch.device, args):
     dataset = PlantDataset(csv_path, get_transforms("test"))
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False, pin_memory=torch.cuda.is_available())
-    targets, predictions = predict(model, loader, device, split)
+    targets, predictions, top3 = predict(model, loader, device, split, args.max_batches)
+    rows = dataset.rows[: len(targets)]
     class_ids = list(range(len(labels)))
     metrics = {
         "accuracy": accuracy_score(targets, predictions),
+        "top3_accuracy": top3_accuracy(targets, top3),
         "macro_f1": f1_score(targets, predictions, average="macro", zero_division=0),
         "weighted_f1": f1_score(targets, predictions, average="weighted", zero_division=0),
     }
@@ -142,22 +187,25 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], device:
     matrix = confusion_matrix(targets, predictions, labels=class_ids)
 
     print(f"{split} accuracy: {metrics['accuracy']:.4f}")
+    print(f"{split} top3_accuracy: {metrics['top3_accuracy']:.4f}")
     print(f"{split} macro_f1: {metrics['macro_f1']:.4f}")
     print(f"{split} weighted_f1: {metrics['weighted_f1']:.4f}")
     print(text_report)
 
     save_classification_report(args.output_dir, split, report, labels)
-    return dataset.rows, targets, predictions, metrics, report, matrix
+    source_table = source_metrics(rows, targets, predictions, top3, split, args.output_dir)
+    return rows, targets, predictions, metrics, report, matrix, source_table
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--splits-dir", type=Path, default=ROOT / "splits")
-    parser.add_argument("--checkpoint", type=Path, default=ROOT / "outputs" / "efficientnet_b3_whole_plant" / "checkpoints" / "best_model.pt")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_whole_plant")
+    parser.add_argument("--checkpoint", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1" / "checkpoints" / "best_model.pt")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
+    parser.add_argument("--max-batches", type=int, default=None)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -171,8 +219,9 @@ def main() -> None:
     test_rows = test_targets = test_predictions = None
     test_matrix = None
     for split in ["train", "val", "test"]:
-        rows, targets, predictions, metrics, report, matrix = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, device, args)
-        results[split] = {"metrics": metrics, "classification_report": report}
+        rows, targets, predictions, metrics, report, matrix, source_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, device, args)
+        results[split] = {"metrics": metrics, "classification_report": report, "source_metrics": source_table}
+        save_confusion_matrix(args.output_dir, split, matrix, labels)
         if split == "test":
             test_rows, test_targets, test_predictions, test_matrix = rows, targets, predictions, matrix
 
@@ -181,7 +230,6 @@ def main() -> None:
     for row in phenology:
         print(row)
 
-    save_confusion_matrix(args.output_dir, "test", test_matrix, labels)
     payload = {"splits": results, "phenology_accuracy": phenology}
     (args.output_dir / "evaluation_report.json").write_text(json.dumps(payload, indent=2) + "\n")
     write_results_md(ROOT / "RESULTS.md", results["test"]["metrics"], results["test"]["classification_report"], phenology)

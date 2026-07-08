@@ -24,7 +24,7 @@ MANIFEST_PATH = METADATA_ROOT / "combined_manifest.csv"
 
 # 0 means unlimited.
 # For the first test, set this to 20 or 50.
-MAX_ACCEPTED_PER_SOURCE_SPECIES = 5
+MAX_ACCEPTED_PER_SOURCE_SPECIES = 0
 
 # 0 means use every photo attached to an accepted iNaturalist observation.
 MAX_PHOTOS_PER_INAT_OBSERVATION = 0
