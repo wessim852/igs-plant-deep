@@ -119,7 +119,10 @@ def save_checkpoint(path: Path, model, class_to_idx, val_macro_f1: float, args) 
 
 
 def load_model_state(path: Path, model, device) -> None:
-    checkpoint = torch.load(path, map_location=device)
+    try:
+        checkpoint = torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        checkpoint = torch.load(path, map_location=device)
     model.load_state_dict(checkpoint["model"])
 
 
@@ -253,6 +256,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1")
     parser.add_argument("--lr-head", type=float, default=1e-3)
     parser.add_argument("--lr-finetune", type=float, default=1e-4)
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-batches", type=int, default=None)
     args = parser.parse_args()
@@ -273,7 +277,8 @@ def main() -> None:
     print(f"train/val batches: {len(train_loader)}/{len(val_loader)}")
 
     model = make_model(len(class_to_idx)).to(device)
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    print(f"label_smoothing: {args.label_smoothing}")
     best_f1 = -1.0
     all_metrics = []
 

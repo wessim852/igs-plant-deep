@@ -43,7 +43,10 @@ def make_model(num_classes: int):
 
 def load_checkpoint(path: Path, device: torch.device):
     with torch.serialization.safe_globals([PosixPath]):
-        checkpoint = torch.load(path, map_location=device)
+        try:
+            checkpoint = torch.load(path, map_location=device, weights_only=False)
+        except TypeError:
+            checkpoint = torch.load(path, map_location=device)
     class_to_idx = checkpoint.get("class_to_idx", CLASS_TO_IDX)
     model = make_model(len(class_to_idx))
     model.load_state_dict(checkpoint["model"])
@@ -62,6 +65,7 @@ def predict(model, loader, device: torch.device, desc: str, max_batches: int | N
     predictions = []
     top3 = []
     targets = []
+    logits_parts = []
     total = min(len(loader), max_batches) if max_batches else len(loader)
     for batch_index, (images, labels) in enumerate(tqdm(loader, desc=desc, total=total, leave=False)):
         if max_batches is not None and batch_index >= max_batches:
@@ -70,7 +74,9 @@ def predict(model, loader, device: torch.device, desc: str, max_batches: int | N
         predictions.extend(logits.argmax(dim=1).cpu().tolist())
         top3.extend(top3_predictions(logits))
         targets.extend(labels.tolist())
-    return targets, predictions, top3
+        logits_parts.append(logits.detach().cpu().numpy())
+    logits_array = np.concatenate(logits_parts, axis=0) if logits_parts else np.empty((0, 0), dtype=np.float32)
+    return targets, predictions, top3, logits_array
 
 
 def split_path(output_dir: Path, split: str, name: str) -> Path:
@@ -108,6 +114,219 @@ def top3_accuracy(targets: list[int], top3: list[list[int]]) -> float:
     return sum(target in guesses for target, guesses in zip(targets, top3)) / len(targets)
 
 
+def softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    if logits.size == 0:
+        return logits
+    scaled = logits.astype(np.float64) / max(float(temperature), 1e-6)
+    scaled -= scaled.max(axis=1, keepdims=True)
+    exp = np.exp(scaled)
+    return exp / exp.sum(axis=1, keepdims=True)
+
+
+def calibration_table(probs: np.ndarray, targets: list[int], bins: int) -> dict:
+    if probs.size == 0:
+        return {"n": 0, "bins": bins, "accuracy": 0.0, "mean_confidence": 0.0, "expected_calibration_error": 0.0, "maximum_calibration_error": 0.0, "bin_rows": []}
+    targets_array = np.asarray(targets)
+    confidence = probs.max(axis=1)
+    predictions = probs.argmax(axis=1)
+    correct = predictions == targets_array
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    bin_index = np.digitize(confidence, edges[1:-1], right=True)
+    rows = []
+    ece = 0.0
+    mce = 0.0
+    for index in range(bins):
+        mask = bin_index == index
+        count = int(mask.sum())
+        if count:
+            mean_confidence = float(confidence[mask].mean())
+            accuracy = float(correct[mask].mean())
+            gap = abs(accuracy - mean_confidence)
+            ece += gap * count / len(targets_array)
+            mce = max(mce, gap)
+        else:
+            mean_confidence = accuracy = gap = None
+        rows.append(
+            {
+                "bin": index + 1,
+                "bin_lower": float(edges[index]),
+                "bin_upper": float(edges[index + 1]),
+                "count": count,
+                "mean_confidence": mean_confidence,
+                "accuracy": accuracy,
+                "absolute_gap": gap,
+            }
+        )
+    high_confidence = []
+    for threshold in [0.80, 0.90, 0.95, 0.99]:
+        mask = confidence >= threshold
+        count = int(mask.sum())
+        high_confidence.append(
+            {
+                "threshold": threshold,
+                "count": count,
+                "accuracy": float(correct[mask].mean()) if count else None,
+                "wrong": int((~correct[mask]).sum()) if count else 0,
+            }
+        )
+    return {
+        "n": int(len(targets_array)),
+        "bins": int(bins),
+        "accuracy": float(correct.mean()),
+        "mean_confidence": float(confidence.mean()),
+        "expected_calibration_error": float(ece),
+        "maximum_calibration_error": float(mce),
+        "high_confidence_thresholds": high_confidence,
+        "bin_rows": rows,
+    }
+
+
+def save_calibration_artifacts(output_dir: Path, prefix: str, calibration: dict) -> None:
+    payload = {key: value for key, value in calibration.items() if key != "bin_rows"}
+    (output_dir / f"{prefix}.json").write_text(json.dumps(payload, indent=2) + "\n")
+    pd.DataFrame(calibration["bin_rows"]).to_csv(output_dir / f"{prefix}_bins.csv", index=False)
+    reliability_name = prefix.replace("calibration_", "reliability_")
+    plot_reliability(calibration, output_dir / f"{reliability_name}.png")
+
+
+def plot_reliability(calibration: dict, path: Path) -> None:
+    rows = [row for row in calibration["bin_rows"] if row["count"] > 0]
+    fig, ax = plt.subplots(figsize=(7.2, 6.0))
+    ax.plot([0, 1], [0, 1], linestyle="--", color="#4b5563", linewidth=1.2, label="perfect calibration")
+    if rows:
+        xs = [row["mean_confidence"] for row in rows]
+        ys = [row["accuracy"] for row in rows]
+        ax.bar(xs, ys, width=0.055, color="#2563eb", alpha=0.72, label="observed accuracy")
+        ax.scatter(xs, ys, color="#111827", s=22, zorder=3)
+        for row in rows:
+            ax.text(row["mean_confidence"], max(0.02, row["accuracy"] - 0.045), str(row["count"]), ha="center", va="top", fontsize=7)
+    ax.set_xlim(0, 1.01)
+    ax.set_ylim(0, 1.01)
+    ax.set_xlabel("Mean predicted confidence")
+    ax.set_ylabel("Empirical accuracy")
+    ax.set_title(f"Reliability diagram | ECE={calibration['expected_calibration_error']:.4f}")
+    ax.legend(loc="lower right")
+    ax.grid(alpha=0.22)
+    fig.tight_layout()
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def fit_temperature(logits: np.ndarray, targets: list[int], device: torch.device) -> float:
+    if logits.size == 0:
+        return 1.0
+    logits_tensor = torch.as_tensor(logits, dtype=torch.float32, device=device)
+    targets_tensor = torch.as_tensor(targets, dtype=torch.long, device=device)
+    log_temperature = torch.zeros((), device=device, requires_grad=True)
+    optimizer = torch.optim.LBFGS([log_temperature], lr=0.1, max_iter=50, line_search_fn="strong_wolfe")
+    criterion = nn.CrossEntropyLoss()
+
+    def closure():
+        optimizer.zero_grad(set_to_none=True)
+        loss = criterion(logits_tensor / log_temperature.exp(), targets_tensor)
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    return float(log_temperature.detach().exp().clamp(1e-3, 100.0).cpu())
+
+
+def select_acceptance_threshold(probs: np.ndarray, targets: list[int], target_precision: float) -> dict:
+    if probs.size == 0:
+        return {"target_precision": target_precision, "threshold": 1.0, "validation_precision": None, "validation_coverage": 0.0, "validation_accepted": 0, "validation_total": 0}
+    targets_array = np.asarray(targets)
+    confidence = probs.max(axis=1)
+    correct = probs.argmax(axis=1) == targets_array
+    best = None
+    for threshold in sorted(np.unique(confidence)):
+        accepted = confidence >= threshold
+        accepted_count = int(accepted.sum())
+        if not accepted_count:
+            continue
+        precision = float(correct[accepted].mean())
+        if precision >= target_precision:
+            best = {
+                "target_precision": target_precision,
+                "threshold": float(threshold),
+                "validation_precision": precision,
+                "validation_coverage": accepted_count / len(targets_array),
+                "validation_accepted": accepted_count,
+                "validation_total": int(len(targets_array)),
+            }
+            break
+    if best is not None:
+        return best
+    threshold = float(confidence.max())
+    accepted = confidence >= threshold
+    return {
+        "target_precision": target_precision,
+        "threshold": threshold,
+        "validation_precision": float(correct[accepted].mean()) if accepted.any() else None,
+        "validation_coverage": float(accepted.mean()),
+        "validation_accepted": int(accepted.sum()),
+        "validation_total": int(len(targets_array)),
+    }
+
+
+def topk_labels_and_scores(probs: np.ndarray, labels: list[str], k: int = 3) -> tuple[list[str], list[str]]:
+    order = np.argsort(-probs)[: min(k, len(probs))]
+    return [labels[index] for index in order], [f"{float(probs[index]):.6f}" for index in order]
+
+
+def save_prediction_csv(
+    output_dir: Path,
+    split: str,
+    rows: list[dict],
+    targets: list[int],
+    raw_probs: np.ndarray,
+    calibrated_probs: np.ndarray,
+    labels: list[str],
+    threshold: float,
+) -> None:
+    records = []
+    for index, row in enumerate(rows):
+        raw_top3_labels, raw_top3_scores = topk_labels_and_scores(raw_probs[index], labels)
+        calibrated_top3_labels, calibrated_top3_scores = topk_labels_and_scores(calibrated_probs[index], labels)
+        pred_index = int(calibrated_probs[index].argmax())
+        calibrated_confidence = float(calibrated_probs[index, pred_index])
+        auto_accept = calibrated_confidence >= threshold
+        records.append(
+            {
+                "row_index": index,
+                "local_path": row.get("local_path", ""),
+                "true_label": labels[targets[index]],
+                "pred_label": labels[pred_index],
+                "correct": labels[targets[index]] == labels[pred_index],
+                "raw_confidence": float(raw_probs[index].max()),
+                "calibrated_confidence": calibrated_confidence,
+                "confidence": calibrated_confidence,
+                "top3_labels": ";".join(calibrated_top3_labels),
+                "top3_calibrated_scores": ";".join(calibrated_top3_scores),
+                "top3_raw_scores": ";".join(raw_top3_scores),
+                "raw_top3_labels": ";".join(raw_top3_labels),
+                "auto_accept": auto_accept,
+                "review_reason": "" if auto_accept else f"calibrated_confidence_below_{threshold:.6f}",
+                "source": row.get("source", ""),
+                "observation_id": row.get("observation_id", ""),
+                "source_record_id": row.get("source_record_id", ""),
+                "photo_id": row.get("photo_id", ""),
+                "quality_grade": row.get("quality_grade", ""),
+                "taxon_name": row.get("taxon_name", ""),
+            }
+        )
+    pd.DataFrame(records).to_csv(split_path(output_dir, split, "predictions_calibrated.csv"), index=False)
+
+
+def save_logits_npz(output_dir: Path, split: str, logits: np.ndarray, targets: list[int], predictions: list[int], top3: list[list[int]]) -> None:
+    np.savez_compressed(
+        split_path(output_dir, split, "logits.npz"),
+        logits=logits.astype(np.float32),
+        targets=np.asarray(targets, dtype=np.int64),
+        predictions=np.asarray(predictions, dtype=np.int64),
+        top3=np.asarray(top3, dtype=np.int64),
+    )
+
+
 def source_metrics(rows: list[dict], targets: list[int], predictions: list[int], top3: list[list[int]], split: str, output_dir: Path) -> list[dict]:
     grouped = defaultdict(list)
     for index, row in enumerate(rows):
@@ -131,6 +350,42 @@ def source_metrics(rows: list[dict], targets: list[int], predictions: list[int],
     return table
 
 
+def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float | None, float | None]:
+    if total == 0:
+        return None, None
+    p_hat = successes / total
+    denom = 1 + z**2 / total
+    center = (p_hat + z**2 / (2 * total)) / denom
+    margin = z * np.sqrt((p_hat * (1 - p_hat) + z**2 / (4 * total)) / total) / denom
+    return max(0.0, center - margin), min(1.0, center + margin)
+
+
+def class_uncertainty_table(matrix: np.ndarray, report: dict, labels: list[str]) -> list[dict]:
+    table = []
+    for index, label in enumerate(labels):
+        support = int(matrix[index].sum())
+        correct = int(matrix[index, index])
+        lower, upper = wilson_interval(correct, support)
+        width = None if lower is None or upper is None else upper - lower
+        values = report.get(label, {})
+        table.append(
+            {
+                "class": label,
+                "support": support,
+                "correct": correct,
+                "errors": support - correct,
+                "precision": float(values.get("precision", 0.0)),
+                "recall": float(values.get("recall", 0.0)),
+                "f1_score": float(values.get("f1-score", 0.0)),
+                "recall_ci95_lower": lower,
+                "recall_ci95_upper": upper,
+                "recall_ci95_width": width,
+                "audit_note": "too few test samples" if support < 100 else ("wide interval" if width is not None and width > 0.15 else "moderate uncertainty"),
+            }
+        )
+    return table
+
+
 def phenology_table(rows: list[dict], targets: list[int], predictions: list[int], idx_to_class: dict[int, str]):
     table = []
     for label in CONFUSABLE:
@@ -148,7 +403,7 @@ def phenology_table(rows: list[dict], targets: list[int], predictions: list[int]
     return table
 
 
-def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[dict]) -> None:
+def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[dict], calibration: dict | None = None) -> None:
     lines = [
         "# Whole-Plant Classifier Results",
         "",
@@ -156,10 +411,23 @@ def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[di
         f"- Test Top-3 accuracy: `{metrics['top3_accuracy']:.4f}`",
         f"- Test macro F1: `{metrics['macro_f1']:.4f}`",
         f"- Test weighted F1: `{metrics['weighted_f1']:.4f}`",
+    ]
+    if calibration:
+        policy = calibration["acceptance_policy"]
+        lines.extend(
+            [
+                f"- Temperature: `{calibration['temperature']:.4f}`",
+                f"- Test ECE before/after temperature: `{calibration['test_before']['expected_calibration_error']:.4f}` / `{calibration['test_after_temperature']['expected_calibration_error']:.4f}`",
+                f"- Auto-accept threshold: `{policy['threshold']:.4f}` for validation precision target `{policy['target_precision']:.2f}`",
+            ]
+        )
+    lines.extend(
+        [
         "",
         "## Confusion Highlights",
         "",
-    ]
+        ]
+    )
     class_rows = [(label, values["f1-score"], values["support"]) for label, values in report.items() if isinstance(values, dict) and "f1-score" in values]
     for label, f1, support in sorted(class_rows, key=lambda item: item[1])[:5]:
         lines.append(f"- `{label}`: F1 `{f1:.4f}` over `{support}` images")
@@ -173,7 +441,7 @@ def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[di
 def evaluate_split(model, split: str, csv_path: Path, labels: list[str], device: torch.device, args):
     dataset = PlantDataset(csv_path, get_transforms("test"))
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False, pin_memory=torch.cuda.is_available())
-    targets, predictions, top3 = predict(model, loader, device, split, args.max_batches)
+    targets, predictions, top3, logits = predict(model, loader, device, split, args.max_batches)
     rows = dataset.rows[: len(targets)]
     class_ids = list(range(len(labels)))
     metrics = {
@@ -194,7 +462,10 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], device:
 
     save_classification_report(args.output_dir, split, report, labels)
     source_table = source_metrics(rows, targets, predictions, top3, split, args.output_dir)
-    return rows, targets, predictions, metrics, report, matrix, source_table
+    uncertainty_table = class_uncertainty_table(matrix, report, labels)
+    pd.DataFrame(uncertainty_table).to_csv(split_path(args.output_dir, split, "class_uncertainty.csv"), index=False)
+    save_logits_npz(args.output_dir, split, logits, targets, predictions, top3)
+    return rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table
 
 
 def main() -> None:
@@ -206,6 +477,8 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
     parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--calibration-bins", type=int, default=15)
+    parser.add_argument("--target-accept-precision", type=float, default=0.95)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -216,23 +489,63 @@ def main() -> None:
     labels = [idx_to_class[index] for index in range(len(idx_to_class))]
 
     results = {}
+    split_outputs = {}
     test_rows = test_targets = test_predictions = None
     test_matrix = None
     for split in ["train", "val", "test"]:
-        rows, targets, predictions, metrics, report, matrix, source_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, device, args)
-        results[split] = {"metrics": metrics, "classification_report": report, "source_metrics": source_table}
+        rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, device, args)
+        results[split] = {"metrics": metrics, "classification_report": report, "source_metrics": source_table, "class_uncertainty": uncertainty_table}
+        split_outputs[split] = {"rows": rows, "targets": targets, "predictions": predictions, "top3": top3, "logits": logits}
         save_confusion_matrix(args.output_dir, split, matrix, labels)
         if split == "test":
             test_rows, test_targets, test_predictions, test_matrix = rows, targets, predictions, matrix
+
+    temperature = fit_temperature(split_outputs["val"]["logits"], split_outputs["val"]["targets"], device)
+    val_raw_probs = softmax_np(split_outputs["val"]["logits"])
+    val_calibrated_probs = softmax_np(split_outputs["val"]["logits"], temperature)
+    test_raw_probs = softmax_np(split_outputs["test"]["logits"])
+    test_calibrated_probs = softmax_np(split_outputs["test"]["logits"], temperature)
+    calibration_before = calibration_table(test_raw_probs, split_outputs["test"]["targets"], args.calibration_bins)
+    calibration_after = calibration_table(test_calibrated_probs, split_outputs["test"]["targets"], args.calibration_bins)
+    val_calibration_before = calibration_table(val_raw_probs, split_outputs["val"]["targets"], args.calibration_bins)
+    val_calibration_after = calibration_table(val_calibrated_probs, split_outputs["val"]["targets"], args.calibration_bins)
+    save_calibration_artifacts(args.output_dir, "calibration_before", calibration_before)
+    save_calibration_artifacts(args.output_dir, "calibration_after_temperature", calibration_after)
+
+    acceptance_policy = select_acceptance_threshold(val_calibrated_probs, split_outputs["val"]["targets"], args.target_accept_precision)
+    threshold = acceptance_policy["threshold"]
+    save_prediction_csv(args.output_dir, "val", split_outputs["val"]["rows"], split_outputs["val"]["targets"], val_raw_probs, val_calibrated_probs, labels, threshold)
+    save_prediction_csv(args.output_dir, "test", split_outputs["test"]["rows"], split_outputs["test"]["targets"], test_raw_probs, test_calibrated_probs, labels, threshold)
+    calibration_payload = {
+        "temperature": temperature,
+        "validation_before": {key: value for key, value in val_calibration_before.items() if key != "bin_rows"},
+        "validation_after_temperature": {key: value for key, value in val_calibration_after.items() if key != "bin_rows"},
+        "test_before": {key: value for key, value in calibration_before.items() if key != "bin_rows"},
+        "test_after_temperature": {key: value for key, value in calibration_after.items() if key != "bin_rows"},
+        "acceptance_policy": acceptance_policy,
+    }
+    (args.output_dir / "temperature_calibration.json").write_text(json.dumps(calibration_payload, indent=2) + "\n")
+    (args.output_dir / "acceptance_thresholds.json").write_text(json.dumps(acceptance_policy, indent=2) + "\n")
+    results["test"]["calibration_before"] = calibration_payload["test_before"]
+    results["test"]["calibration_after_temperature"] = calibration_payload["test_after_temperature"]
+    results["val"]["calibration_before"] = calibration_payload["validation_before"]
+    results["val"]["calibration_after_temperature"] = calibration_payload["validation_after_temperature"]
+    print(f"temperature: {temperature:.4f}")
+    print(f"test ECE before/after: {calibration_before['expected_calibration_error']:.4f}/{calibration_after['expected_calibration_error']:.4f}")
+    print(
+        "acceptance threshold: "
+        f"{threshold:.4f} for target precision {args.target_accept_precision:.2f} "
+        f"(val precision={acceptance_policy['validation_precision']}, coverage={acceptance_policy['validation_coverage']:.4f})"
+    )
 
     phenology = phenology_table(test_rows, test_targets, test_predictions, idx_to_class)
     print("phenology-stratified accuracy")
     for row in phenology:
         print(row)
 
-    payload = {"splits": results, "phenology_accuracy": phenology}
+    payload = {"splits": results, "phenology_accuracy": phenology, "temperature_calibration": calibration_payload}
     (args.output_dir / "evaluation_report.json").write_text(json.dumps(payload, indent=2) + "\n")
-    write_results_md(ROOT / "RESULTS.md", results["test"]["metrics"], results["test"]["classification_report"], phenology)
+    write_results_md(ROOT / "RESULTS.md", results["test"]["metrics"], results["test"]["classification_report"], phenology, calibration_payload)
 
 
 if __name__ == "__main__":
