@@ -18,9 +18,11 @@ metadata/
 .lavish/
 .uv-cache/
 .ipynb_checkpoints/
+.obsidian/
 notebook/
 outputs/
 tt/
+real/
 RESULTS.md
 src/download-allsources.py
 src/download_remaining.py
