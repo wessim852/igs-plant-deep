@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from collections import defaultdict
@@ -27,6 +28,12 @@ from preprocessing import get_transforms
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFUSABLE = ["tomato", "potato", "pepper"]
+STALE_EVALUATION_ARTIFACTS = [
+    "train_confusion_matrix.csv",
+    "train_confusion_matrix.png",
+    "val_confusion_matrix.csv",
+    "val_confusion_matrix.png",
+]
 
 
 def resolve_device(value: str) -> torch.device:
@@ -41,18 +48,62 @@ def make_model(num_classes: int):
     return model
 
 
+def checkpoint_run_dir(checkpoint: Path) -> Path:
+    return checkpoint.parent.parent if checkpoint.parent.name == "checkpoints" else checkpoint.parent
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def load_checkpoint(path: Path, device: torch.device):
     with torch.serialization.safe_globals([PosixPath]):
         try:
-            checkpoint = torch.load(path, map_location=device, weights_only=False)
+            checkpoint = torch.load(path, map_location=device, weights_only=True)
         except TypeError:
             checkpoint = torch.load(path, map_location=device)
+        except Exception as error:
+            if "Weights only load failed" not in str(error):
+                raise
+            checkpoint = torch.load(path, map_location=device, weights_only=False)
     class_to_idx = checkpoint.get("class_to_idx", CLASS_TO_IDX)
     model = make_model(len(class_to_idx))
     model.load_state_dict(checkpoint["model"])
     model.to(device)
     model.eval()
     return model, class_to_idx
+
+
+def clear_stale_evaluation_artifacts(output_dir: Path) -> None:
+    for relative_path in STALE_EVALUATION_ARTIFACTS:
+        path = output_dir / relative_path
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+
+
+def read_split_labels(splits_dir: Path) -> set[str]:
+    labels = set()
+    for split in ["train", "val", "test"]:
+        frame = pd.read_csv(splits_dir / f"{split}.csv", usecols=["train_label"])
+        labels.update(frame["train_label"].dropna().astype(str))
+    return labels
+
+
+def validate_checkpoint_labels(splits_dir: Path, class_to_idx: dict[str, int]) -> None:
+    split_labels = read_split_labels(splits_dir)
+    checkpoint_labels = set(class_to_idx)
+    missing_from_checkpoint = sorted(split_labels - checkpoint_labels)
+    extra_in_checkpoint = sorted(checkpoint_labels - split_labels)
+    if missing_from_checkpoint or extra_in_checkpoint:
+        raise RuntimeError(
+            "checkpoint class labels do not match split labels; "
+            f"missing_from_checkpoint={missing_from_checkpoint}; "
+            f"extra_in_checkpoint={extra_in_checkpoint}"
+        )
 
 
 def top3_predictions(logits) -> list[list[int]]:
@@ -403,43 +454,8 @@ def phenology_table(rows: list[dict], targets: list[int], predictions: list[int]
     return table
 
 
-def write_results_md(path: Path, metrics: dict, report: dict, phenology: list[dict], calibration: dict | None = None) -> None:
-    lines = [
-        "# Whole-Plant Classifier Results",
-        "",
-        f"- Test accuracy: `{metrics['accuracy']:.4f}`",
-        f"- Test Top-3 accuracy: `{metrics['top3_accuracy']:.4f}`",
-        f"- Test macro F1: `{metrics['macro_f1']:.4f}`",
-        f"- Test weighted F1: `{metrics['weighted_f1']:.4f}`",
-    ]
-    if calibration:
-        policy = calibration["acceptance_policy"]
-        lines.extend(
-            [
-                f"- Temperature: `{calibration['temperature']:.4f}`",
-                f"- Test ECE before/after temperature: `{calibration['test_before']['expected_calibration_error']:.4f}` / `{calibration['test_after_temperature']['expected_calibration_error']:.4f}`",
-                f"- Auto-accept threshold: `{policy['threshold']:.4f}` for validation precision target `{policy['target_precision']:.2f}`",
-            ]
-        )
-    lines.extend(
-        [
-        "",
-        "## Confusion Highlights",
-        "",
-        ]
-    )
-    class_rows = [(label, values["f1-score"], values["support"]) for label, values in report.items() if isinstance(values, dict) and "f1-score" in values]
-    for label, f1, support in sorted(class_rows, key=lambda item: item[1])[:5]:
-        lines.append(f"- `{label}`: F1 `{f1:.4f}` over `{support}` images")
-    lines.extend(["", "## Phenology Accuracy", "", "| species | phenology | images | accuracy |", "| --- | --- | ---: | ---: |"])
-    for row in phenology:
-        accuracy = "" if row["accuracy"] is None else f"{row['accuracy']:.4f}"
-        lines.append(f"| {row['species']} | {row['phenology']} | {row['images']} | {accuracy} |")
-    path.write_text("\n".join(lines) + "\n")
-
-
-def evaluate_split(model, split: str, csv_path: Path, labels: list[str], device: torch.device, args):
-    dataset = PlantDataset(csv_path, get_transforms("test"))
+def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_to_idx: dict[str, int], device: torch.device, args):
+    dataset = PlantDataset(csv_path, get_transforms("test"), class_to_idx=class_to_idx)
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False, pin_memory=torch.cuda.is_available())
     targets, predictions, top3, logits = predict(model, loader, device, split, args.max_batches)
     rows = dataset.rows[: len(targets)]
@@ -472,7 +488,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--splits-dir", type=Path, default=ROOT / "splits")
     parser.add_argument("--checkpoint", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1" / "checkpoints" / "best_model.pt")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1")
+    parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
@@ -481,24 +497,27 @@ def main() -> None:
     parser.add_argument("--target-accept-precision", type=float, default=0.95)
     args = parser.parse_args()
 
+    if args.output_dir is None:
+        args.output_dir = checkpoint_run_dir(args.checkpoint)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     assert_no_overlap(args.splits_dir / "train.csv", args.splits_dir / "val.csv", args.splits_dir / "test.csv")
     device = resolve_device(args.device)
     model, class_to_idx = load_checkpoint(args.checkpoint, device)
+    validate_checkpoint_labels(args.splits_dir, class_to_idx)
+    clear_stale_evaluation_artifacts(args.output_dir)
     idx_to_class = {index: label for label, index in class_to_idx.items()}
     labels = [idx_to_class[index] for index in range(len(idx_to_class))]
 
     results = {}
     split_outputs = {}
     test_rows = test_targets = test_predictions = None
-    test_matrix = None
     for split in ["train", "val", "test"]:
-        rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, device, args)
+        rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, class_to_idx, device, args)
         results[split] = {"metrics": metrics, "classification_report": report, "source_metrics": source_table, "class_uncertainty": uncertainty_table}
         split_outputs[split] = {"rows": rows, "targets": targets, "predictions": predictions, "top3": top3, "logits": logits}
-        save_confusion_matrix(args.output_dir, split, matrix, labels)
         if split == "test":
-            test_rows, test_targets, test_predictions, test_matrix = rows, targets, predictions, matrix
+            test_rows, test_targets, test_predictions = rows, targets, predictions
+            save_confusion_matrix(args.output_dir, split, matrix, labels)
 
     temperature = fit_temperature(split_outputs["val"]["logits"], split_outputs["val"]["targets"], device)
     val_raw_probs = softmax_np(split_outputs["val"]["logits"])
@@ -516,7 +535,9 @@ def main() -> None:
     threshold = acceptance_policy["threshold"]
     save_prediction_csv(args.output_dir, "val", split_outputs["val"]["rows"], split_outputs["val"]["targets"], val_raw_probs, val_calibrated_probs, labels, threshold)
     save_prediction_csv(args.output_dir, "test", split_outputs["test"]["rows"], split_outputs["test"]["targets"], test_raw_probs, test_calibrated_probs, labels, threshold)
+    checkpoint_info = {"path": str(args.checkpoint.resolve()), "sha256": file_sha256(args.checkpoint)}
     calibration_payload = {
+        "checkpoint": checkpoint_info,
         "temperature": temperature,
         "validation_before": {key: value for key, value in val_calibration_before.items() if key != "bin_rows"},
         "validation_after_temperature": {key: value for key, value in val_calibration_after.items() if key != "bin_rows"},
@@ -524,8 +545,11 @@ def main() -> None:
         "test_after_temperature": {key: value for key, value in calibration_after.items() if key != "bin_rows"},
         "acceptance_policy": acceptance_policy,
     }
-    (args.output_dir / "temperature_calibration.json").write_text(json.dumps(calibration_payload, indent=2) + "\n")
-    (args.output_dir / "acceptance_thresholds.json").write_text(json.dumps(acceptance_policy, indent=2) + "\n")
+    acceptance_payload = {**acceptance_policy, "checkpoint": checkpoint_info}
+    for path in {args.output_dir / "temperature_calibration.json", args.checkpoint.parent / "temperature_calibration.json"}:
+        path.write_text(json.dumps(calibration_payload, indent=2) + "\n")
+    for path in {args.output_dir / "acceptance_thresholds.json", args.checkpoint.parent / "acceptance_thresholds.json"}:
+        path.write_text(json.dumps(acceptance_payload, indent=2) + "\n")
     results["test"]["calibration_before"] = calibration_payload["test_before"]
     results["test"]["calibration_after_temperature"] = calibration_payload["test_after_temperature"]
     results["val"]["calibration_before"] = calibration_payload["validation_before"]
@@ -545,7 +569,6 @@ def main() -> None:
 
     payload = {"splits": results, "phenology_accuracy": phenology, "temperature_calibration": calibration_payload}
     (args.output_dir / "evaluation_report.json").write_text(json.dumps(payload, indent=2) + "\n")
-    write_results_md(ROOT / "RESULTS.md", results["test"]["metrics"], results["test"]["classification_report"], phenology, calibration_payload)
 
 
 if __name__ == "__main__":

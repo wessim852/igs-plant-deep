@@ -26,15 +26,16 @@ warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
 
 class PlantDataset(Dataset):
-    def __init__(self, csv_path: Path, transform=None, verify_images: bool = True):
+    def __init__(self, csv_path: Path, transform=None, verify_images: bool = True, class_to_idx: dict[str, int] | None = None):
         self.csv_path = Path(csv_path)
         self.transform = transform
+        self.class_to_idx = class_to_idx or CLASS_TO_IDX
         frame = pd.read_csv(self.csv_path, low_memory=False)
         rows = frame.to_dict("records")
         self.rows = []
         for row in rows:
             path = ROOT / str(row["local_path"])
-            if not path.exists() or row["train_label"] not in CLASS_TO_IDX:
+            if not path.exists() or row["train_label"] not in self.class_to_idx:
                 print(f"skip missing/unknown: {path}")
                 continue
             if verify_images and not is_valid_image(path):
@@ -54,7 +55,7 @@ class PlantDataset(Dataset):
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         if self.transform:
             image = self.transform(image=image)["image"]
-        target = torch.tensor(CLASS_TO_IDX[row["train_label"]], dtype=torch.long)
+        target = torch.tensor(self.class_to_idx[row["train_label"]], dtype=torch.long)
         return image, target
 
     def sample_weights(self):

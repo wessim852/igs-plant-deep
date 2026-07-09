@@ -6,7 +6,7 @@ import json
 import os
 import random
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PosixPath
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp")
 import matplotlib
@@ -24,6 +24,46 @@ from dataset import build_dataloaders
 
 
 ROOT = Path(__file__).resolve().parents[2]
+STALE_EVALUATION_ARTIFACTS = [
+    "evaluation_report.json",
+    "temperature_calibration.json",
+    "acceptance_thresholds.json",
+    "classification_report.csv",
+    "classification_report.png",
+    "train_classification_report.csv",
+    "train_classification_report.png",
+    "val_classification_report.csv",
+    "val_classification_report.png",
+    "val_classification_report.txt",
+    "val_classification_report.json",
+    "test_classification_report.txt",
+    "test_classification_report.json",
+    "predictions_calibrated.csv",
+    "val_predictions_calibrated.csv",
+    "calibration_before.json",
+    "calibration_before_bins.csv",
+    "calibration_after_temperature.json",
+    "calibration_after_temperature_bins.csv",
+    "reliability_before.png",
+    "reliability_after_temperature.png",
+    "logits.npz",
+    "train_logits.npz",
+    "val_logits.npz",
+    "class_uncertainty.csv",
+    "train_class_uncertainty.csv",
+    "val_class_uncertainty.csv",
+    "source_metrics.csv",
+    "train_source_metrics.csv",
+    "val_source_metrics.csv",
+    "confusion_matrix.csv",
+    "confusion_matrix.png",
+    "train_confusion_matrix.csv",
+    "train_confusion_matrix.png",
+    "val_confusion_matrix.csv",
+    "val_confusion_matrix.png",
+    "checkpoints/temperature_calibration.json",
+    "checkpoints/acceptance_thresholds.json",
+]
 
 
 def set_seed(seed: int) -> None:
@@ -31,7 +71,15 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
+def clear_stale_evaluation_artifacts(output_dir: Path) -> None:
+    for relative_path in STALE_EVALUATION_ARTIFACTS:
+        path = output_dir / relative_path
+        if path.is_file() or path.is_symlink():
+            path.unlink()
 
 
 def resolve_device(value: str) -> torch.device:
@@ -119,10 +167,15 @@ def save_checkpoint(path: Path, model, class_to_idx, val_macro_f1: float, args) 
 
 
 def load_model_state(path: Path, model, device) -> None:
-    try:
-        checkpoint = torch.load(path, map_location=device, weights_only=False)
-    except TypeError:
-        checkpoint = torch.load(path, map_location=device)
+    with torch.serialization.safe_globals([PosixPath]):
+        try:
+            checkpoint = torch.load(path, map_location=device, weights_only=True)
+        except TypeError:
+            checkpoint = torch.load(path, map_location=device)
+        except Exception as error:
+            if "Weights only load failed" not in str(error):
+                raise
+            checkpoint = torch.load(path, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
 
 
@@ -263,6 +316,7 @@ def main() -> None:
 
     set_seed(args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_evaluation_artifacts(args.output_dir)
     print(f"seed: {args.seed}")
     device = resolve_device(args.device)
     print(f"device: {device}")
