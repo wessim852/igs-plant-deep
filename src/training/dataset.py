@@ -10,7 +10,7 @@ import cv2
 import pandas as pd
 import torch
 from PIL import Image, UnidentifiedImageError
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, Dataset
 
 from preprocessing import get_transforms
 
@@ -58,10 +58,6 @@ class PlantDataset(Dataset):
         target = torch.tensor(self.class_to_idx[row["train_label"]], dtype=torch.long)
         return image, target
 
-    def sample_weights(self):
-        return torch.DoubleTensor([float(row.get("sample_weight", 1.0) or 1.0) for row in self.rows])
-
-
 def is_valid_image(path: Path) -> bool:
     try:
         with Image.open(path) as image:
@@ -94,22 +90,21 @@ def build_dataloaders(
     batch_size: int,
     num_workers: int,
     output_dir: Path | None = None,
+    augmentation: str = "baseline",
+    seed: int = 42,
 ):
     splits_dir = Path(splits_dir)
     train_csv = splits_dir / "train.csv"
     val_csv = splits_dir / "val.csv"
-    test_csv = splits_dir / "test.csv"
-    assert_no_overlap(train_csv, val_csv, test_csv)
+    assert_no_overlap(train_csv, val_csv, splits_dir / "test.csv")
 
-    train_ds = PlantDataset(train_csv, get_transforms("train"))
+    train_ds = PlantDataset(train_csv, get_transforms("train", augmentation))
     val_ds = PlantDataset(val_csv, get_transforms("val"))
-    test_ds = PlantDataset(test_csv, get_transforms("test"))
     if output_dir:
         save_label_encoder(Path(output_dir) / "label_encoder.json")
 
-    sampler = WeightedRandomSampler(train_ds.sample_weights(), num_samples=len(train_ds), replacement=True)
     common = {"batch_size": batch_size, "num_workers": num_workers, "pin_memory": torch.cuda.is_available()}
-    train_loader = DataLoader(train_ds, sampler=sampler, **common)
+    generator = torch.Generator().manual_seed(seed)
+    train_loader = DataLoader(train_ds, shuffle=True, generator=generator, **common)
     val_loader = DataLoader(val_ds, shuffle=False, **common)
-    test_loader = DataLoader(test_ds, shuffle=False, **common)
-    return train_loader, val_loader, test_loader, CLASS_TO_IDX
+    return train_loader, val_loader, CLASS_TO_IDX

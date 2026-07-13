@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from sklearn.model_selection import StratifiedGroupKFold
 
-from labels import CLASSES, phenology_weight
+from labels import CLASSES
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +25,7 @@ def read_rows(path: Path) -> list[dict[str, str]]:
 def write_rows(path: Path, rows: list[dict[str, str]], fieldnames: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer = csv.DictWriter(file, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -44,15 +45,26 @@ def assert_no_group_overlap(splits: dict[str, list[dict[str, str]]]) -> None:
         raise RuntimeError(f"group leakage: {group} appears in {sorted(parts)}")
 
 
-def add_train_weights(rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    counts = Counter(row["train_label"] for row in rows)
-    total = len(rows)
-    class_weights = {label: total / (len(counts) * count) for label, count in counts.items()}
-    weighted = []
+def cap_class_groups(rows: list[dict[str, str]], label: str, cap: int, seed: int) -> list[dict[str, str]]:
+    if cap <= 0:
+        raise ValueError("class cap must be positive")
+    groups = defaultdict(list)
+    kept = []
     for row in rows:
-        weight = class_weights[row["train_label"]] * phenology_weight(row["train_label"], row.get("phenology", ""))
-        weighted.append({**row, "sample_weight": f"{weight:.8f}"})
-    return weighted
+        if row["train_label"] == label:
+            groups[group_id(row)].append(row)
+        else:
+            kept.append(row)
+
+    group_ids = sorted(groups)
+    random.Random(seed).shuffle(group_ids)
+    selected = 0
+    for identifier in group_ids:
+        group = groups[identifier]
+        if selected + len(group) <= cap:
+            kept.extend(group)
+            selected += len(group)
+    return sorted(kept, key=lambda row: row["local_path"])
 
 
 def main() -> None:
@@ -60,6 +72,7 @@ def main() -> None:
     parser.add_argument("--input", type=Path, default=INPUT)
     parser.add_argument("--output-dir", type=Path, default=SPLITS)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--olive-train-cap", type=int, default=2000)
     args = parser.parse_args()
 
     rows = [
@@ -89,7 +102,11 @@ def main() -> None:
         splits[split].append({**row, "split": split})
 
     assert_no_group_overlap(splits)
-    train_rows = add_train_weights(splits["train"])
+    train_rows = cap_class_groups(splits["train"], "olive", args.olive_train_cap, args.seed)
+    train_rows = [
+        {**{key: value.replace("\n", " ").replace("\r", " ") for key, value in row.items()}, "sample_weight": ""}
+        for row in train_rows
+    ]
     val_rows = [{**row, "sample_weight": ""} for row in splits["val"]]
     test_rows = [{**row, "sample_weight": ""} for row in splits["test"]]
     fieldnames = list(rows[0].keys()) + ["split", "sample_weight"]

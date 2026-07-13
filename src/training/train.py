@@ -15,8 +15,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from sklearn.metrics import classification_report, f1_score
+from sklearn.metrics import classification_report, f1_score, recall_score
 from torch import nn
+from torch.nn import functional as F
 from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
 from tqdm.auto import tqdm
 
@@ -94,6 +95,37 @@ def make_model(num_classes: int):
     return model
 
 
+class BalancedSoftmaxLoss(nn.Module):
+    def __init__(self, class_counts: torch.Tensor, label_smoothing: float = 0.0):
+        super().__init__()
+        if torch.any(class_counts <= 0):
+            raise ValueError("Balanced Softmax requires positive class counts")
+        self.register_buffer("log_class_counts", class_counts.float().log())
+        self.label_smoothing = label_smoothing
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(logits + self.log_class_counts, targets, label_smoothing=self.label_smoothing)
+
+
+def class_balanced_weights(class_counts: torch.Tensor, beta: float) -> torch.Tensor:
+    if not 0 <= beta < 1:
+        raise ValueError("class balance beta must be in [0, 1)")
+    counts = class_counts.float()
+    weights = (1 - beta) / (1 - torch.pow(beta, counts)) if beta else torch.ones_like(counts)
+    return weights / weights.mean()
+
+
+def make_criterion(name: str, class_counts: torch.Tensor, label_smoothing: float, beta: float, device: torch.device):
+    if name == "ce":
+        return nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    if name == "balanced-softmax":
+        return BalancedSoftmaxLoss(class_counts, label_smoothing).to(device)
+    if name == "class-balanced":
+        weights = class_balanced_weights(class_counts, beta).to(device)
+        return nn.CrossEntropyLoss(weight=weights, label_smoothing=label_smoothing)
+    raise ValueError(f"unknown loss: {name}")
+
+
 def set_backbone_trainable(model, trainable: bool) -> None:
     for parameter in model.features.parameters():
         parameter.requires_grad = trainable
@@ -104,7 +136,16 @@ def topk_correct(logits, labels, k: int) -> int:
     return logits.topk(k, dim=1).indices.eq(labels[:, None]).any(dim=1).sum().item()
 
 
-def run_epoch(model, loader, criterion, optimizer, device, desc: str, max_batches: int | None = None):
+def run_epoch(
+    model,
+    loader,
+    criterion,
+    optimizer,
+    device,
+    desc: str,
+    tail_class_ids: list[int],
+    max_batches: int | None = None,
+):
     training = optimizer is not None
     model.train(training)
     total = min(len(loader), max_batches) if max_batches else len(loader)
@@ -136,11 +177,14 @@ def run_epoch(model, loader, criterion, optimizer, device, desc: str, max_batche
         predictions.extend(pred.detach().cpu().tolist())
         targets.extend(labels.detach().cpu().tolist())
 
+    class_ids = list(range(len(loader.dataset.class_to_idx)))
     return {
         "loss": running_loss / max(1, seen),
         "accuracy": correct / max(1, seen),
         "top3_accuracy": top3 / max(1, seen),
         "macro_f1": f1_score(targets, predictions, average="macro", zero_division=0) if targets else 0.0,
+        "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
+        "tail_macro_recall": recall_score(targets, predictions, labels=tail_class_ids, average="macro", zero_division=0) if targets else 0.0,
     }
 
 
@@ -148,7 +192,9 @@ def log_epoch(stage: str, epoch: int, train_metrics: dict[str, float], val_metri
     print(
         f"{stage} epoch {epoch:02d} | "
         f"train_loss={train_metrics['loss']:.4f} train_acc={train_metrics['accuracy']:.4f} train_top3={train_metrics['top3_accuracy']:.4f} train_macro_f1={train_metrics['macro_f1']:.4f} | "
-        f"val_loss={val_metrics['loss']:.4f} val_acc={val_metrics['accuracy']:.4f} val_top3={val_metrics['top3_accuracy']:.4f} val_macro_f1={val_metrics['macro_f1']:.4f}"
+        f"val_loss={val_metrics['loss']:.4f} val_acc={val_metrics['accuracy']:.4f} val_top3={val_metrics['top3_accuracy']:.4f} "
+        f"val_macro_f1={val_metrics['macro_f1']:.4f} val_macro_recall={val_metrics['macro_recall']:.4f} "
+        f"val_tail_recall={val_metrics['tail_macro_recall']:.4f}"
     )
 
 
@@ -179,18 +225,43 @@ def load_model_state(path: Path, model, device) -> None:
     model.load_state_dict(checkpoint["model"])
 
 
-def train_stage(stage, epochs, model, train_loader, val_loader, criterion, optimizer, scheduler, device, args, class_to_idx, best_f1):
+def train_stage(
+    stage,
+    epochs,
+    model,
+    train_loader,
+    val_loader,
+    criterion,
+    optimizer,
+    scheduler,
+    device,
+    args,
+    class_to_idx,
+    tail_class_ids,
+    best_f1,
+    early_stopping_patience: int | None = None,
+):
     metrics = []
+    epochs_without_improvement = 0
     for epoch in range(1, epochs + 1):
-        train_metrics = run_epoch(model, train_loader, criterion, optimizer, device, f"{stage} epoch {epoch} train", args.max_batches)
-        val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", args.max_batches)
+        train_metrics = run_epoch(model, train_loader, criterion, optimizer, device, f"{stage} epoch {epoch} train", tail_class_ids, args.max_batches)
+        val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", tail_class_ids, args.max_batches)
         if scheduler:
             scheduler.step()
         log_epoch(stage, epoch, train_metrics, val_metrics)
         metrics.append({"stage": stage, "epoch": epoch, "train": train_metrics, "val": val_metrics})
         if val_metrics["macro_f1"] > best_f1:
             best_f1 = val_metrics["macro_f1"]
+            epochs_without_improvement = 0
             save_checkpoint(args.output_dir / "checkpoints" / "best_model.pt", model, class_to_idx, best_f1, args)
+        elif early_stopping_patience is not None:
+            epochs_without_improvement += 1
+            if epochs_without_improvement >= early_stopping_patience:
+                print(
+                    f"early stopping {stage} after epoch {epoch}: "
+                    f"validation macro F1 did not improve for {early_stopping_patience} epochs"
+                )
+                break
     return best_f1, metrics
 
 
@@ -207,13 +278,10 @@ def plot_distribution(labels: list[str], values: list[float], title: str, ylabel
 
 def save_class_distribution(splits_dir: Path, output_dir: Path) -> None:
     counts_by_split = {}
-    train_rows = []
     for split in ["train", "val", "test"]:
         with (splits_dir / f"{split}.csv").open(newline="", encoding="utf-8") as file:
             rows = list(csv.DictReader(file))
         counts_by_split[split] = Counter(row["train_label"] for row in rows)
-        if split == "train":
-            train_rows = rows
     labels = sorted(set().union(*(counts.keys() for counts in counts_by_split.values())))
     bottom = np.zeros(len(labels))
     plt.figure(figsize=(max(12, len(labels) * 0.35), 7))
@@ -230,15 +298,11 @@ def save_class_distribution(splits_dir: Path, output_dir: Path) -> None:
     plt.savefig(output_dir / "class_distribution_before_augmentation.png", dpi=150)
     plt.close()
 
-    weights_by_label = Counter()
-    for row in train_rows:
-        weights_by_label[row["train_label"]] += float(row.get("sample_weight", 1.0) or 1.0)
-    total_weight = sum(weights_by_label.values()) or 1.0
-    sampled = [len(train_rows) * weights_by_label[label] / total_weight for label in labels]
+    sampled = [counts_by_split["train"].get(label, 0) for label in labels]
     plot_distribution(
         labels,
         sampled,
-        "Expected train class exposure after weighted sampler",
+        "Expected train class exposure with natural sampling",
         "images sampled per epoch",
         output_dir / "class_distribution_after_augmentation.png",
     )
@@ -248,12 +312,14 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
     if not metrics:
         return
     xs = list(range(1, len(metrics) + 1))
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    fig, axes = plt.subplots(3, 2, figsize=(12, 11))
     for axis, key, title in [
         (axes[0, 0], "loss", "Loss"),
         (axes[0, 1], "accuracy", "Top-1 accuracy"),
         (axes[1, 0], "top3_accuracy", "Top-3 accuracy"),
         (axes[1, 1], "macro_f1", "Macro F1"),
+        (axes[2, 0], "macro_recall", "Macro recall"),
+        (axes[2, 1], "tail_macro_recall", "Tail macro recall"),
     ]:
         axis.plot(xs, [row["train"][key] for row in metrics], label="train")
         axis.plot(xs, [row["val"][key] for row in metrics], label="val")
@@ -306,13 +372,21 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v2")
     parser.add_argument("--lr-head", type=float, default=1e-3)
     parser.add_argument("--lr-finetune", type=float, default=1e-4)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--loss", choices=["ce", "balanced-softmax", "class-balanced"], default="ce")
+    parser.add_argument("--augmentation", choices=["baseline", "trivial", "randaugment", "random-erasing"], default="baseline")
+    parser.add_argument("--class-balance-beta", type=float, default=0.999)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--early-stopping-patience", type=int, default=4)
+    parser.add_argument("--olive-train-cap", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-batches", type=int, default=None)
     args = parser.parse_args()
+    if args.early_stopping_patience <= 0:
+        parser.error("--early-stopping-patience must be positive")
 
     set_seed(args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -322,29 +396,61 @@ def main() -> None:
     print(f"device: {device}")
 
     save_class_distribution(args.splits_dir, args.output_dir)
-    train_loader, val_loader, test_loader, class_to_idx = build_dataloaders(
+    train_loader, val_loader, class_to_idx = build_dataloaders(
         args.splits_dir,
         args.batch_size,
         args.num_workers,
         args.output_dir,
+        args.augmentation,
+        args.seed,
     )
     print(f"train/val batches: {len(train_loader)}/{len(val_loader)}")
 
+    counts_by_label = Counter(row["train_label"] for row in train_loader.dataset.rows)
+    if counts_by_label["olive"] > args.olive_train_cap:
+        raise RuntimeError(
+            f"olive training count is {counts_by_label['olive']}, expected at most {args.olive_train_cap}; "
+            "rerun src/data/03_split_dataset.py"
+        )
+    class_counts = torch.tensor(
+        [counts_by_label[label] for label, _index in sorted(class_to_idx.items(), key=lambda item: item[1])],
+        dtype=torch.float32,
+    )
+    tail_labels = sorted(label for label, count in counts_by_label.items() if count < 600)
+    tail_class_ids = [class_to_idx[label] for label in tail_labels]
+    print(f"loss/augmentation: {args.loss}/{args.augmentation}")
+    print(f"tail classes (<600 train images): {tail_labels}")
+
     model = make_model(len(class_to_idx)).to(device)
-    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-    print(f"label_smoothing: {args.label_smoothing}")
+    criterion = make_criterion(args.loss, class_counts, args.label_smoothing, args.class_balance_beta, device)
+    print(f"label_smoothing/weight_decay: {args.label_smoothing}/{args.weight_decay}")
     best_f1 = -1.0
     all_metrics = []
 
     set_backbone_trainable(model, False)
-    optimizer = torch.optim.Adam((p for p in model.parameters() if p.requires_grad), lr=args.lr_head)
-    best_f1, stage_metrics = train_stage("stage1", args.epochs_stage1, model, train_loader, val_loader, criterion, optimizer, None, device, args, class_to_idx, best_f1)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr_head, weight_decay=args.weight_decay)
+    best_f1, stage_metrics = train_stage("stage1", args.epochs_stage1, model, train_loader, val_loader, criterion, optimizer, None, device, args, class_to_idx, tail_class_ids, best_f1)
     all_metrics.extend(stage_metrics)
 
     set_backbone_trainable(model, True)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr_finetune)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr_finetune, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs_stage2))
-    best_f1, stage_metrics = train_stage("stage2", args.epochs_stage2, model, train_loader, val_loader, criterion, optimizer, scheduler, device, args, class_to_idx, best_f1)
+    best_f1, stage_metrics = train_stage(
+        "stage2",
+        args.epochs_stage2,
+        model,
+        train_loader,
+        val_loader,
+        criterion,
+        optimizer,
+        scheduler,
+        device,
+        args,
+        class_to_idx,
+        tail_class_ids,
+        best_f1,
+        args.early_stopping_patience,
+    )
     all_metrics.extend(stage_metrics)
 
     (args.output_dir / "metrics.json").write_text(json.dumps(all_metrics, indent=2) + "\n")
@@ -352,7 +458,6 @@ def main() -> None:
     checkpoint_path = args.output_dir / "checkpoints" / "best_model.pt"
     load_model_state(checkpoint_path, model, device)
     save_final_classification_report(model, val_loader, "val", class_to_idx, device, args.output_dir, args.max_batches)
-    save_final_classification_report(model, test_loader, "test", class_to_idx, device, args.output_dir, args.max_batches)
     print(f"best val macro F1: {best_f1:.4f}")
     print(f"checkpoint: {checkpoint_path}")
 

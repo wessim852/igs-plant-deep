@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path, PosixPath
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp")
@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import torch
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score, recall_score
 from torch import nn
 from torch.utils.data import DataLoader
 from torchvision.models import efficientnet_b3
@@ -437,6 +437,42 @@ def class_uncertainty_table(matrix: np.ndarray, report: dict, labels: list[str])
     return table
 
 
+def bootstrap_metric_intervals(
+    rows: list[dict],
+    targets: list[int],
+    predictions: list[int],
+    class_ids: list[int],
+    tail_class_ids: list[int],
+    samples: int,
+    seed: int,
+) -> dict:
+    if samples <= 0 or not rows:
+        return {}
+    grouped = defaultdict(list)
+    for index, row in enumerate(rows):
+        identifier = f"{row.get('source', '')}:{row.get('source_record_id') or row.get('observation_id') or row.get('local_path')}"
+        grouped[identifier].append(index)
+    groups = list(grouped.values())
+    rng = np.random.default_rng(seed)
+    y_true = np.asarray(targets)
+    y_pred = np.asarray(predictions)
+    values = defaultdict(list)
+    for _ in range(samples):
+        indexes = np.concatenate([groups[index] for index in rng.integers(0, len(groups), len(groups))])
+        sampled_true = y_true[indexes]
+        sampled_pred = y_pred[indexes]
+        values["accuracy"].append(accuracy_score(sampled_true, sampled_pred))
+        values["macro_f1"].append(f1_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
+        values["macro_recall"].append(recall_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
+        values["tail_macro_recall"].append(
+            recall_score(sampled_true, sampled_pred, labels=tail_class_ids, average="macro", zero_division=0)
+        )
+    return {
+        name: {"lower": float(np.quantile(metric_values, 0.025)), "upper": float(np.quantile(metric_values, 0.975))}
+        for name, metric_values in values.items()
+    }
+
+
 def phenology_table(rows: list[dict], targets: list[int], predictions: list[int], idx_to_class: dict[int, str]):
     table = []
     for label in CONFUSABLE:
@@ -454,7 +490,7 @@ def phenology_table(rows: list[dict], targets: list[int], predictions: list[int]
     return table
 
 
-def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_to_idx: dict[str, int], device: torch.device, args):
+def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_to_idx: dict[str, int], tail_class_ids: list[int], device: torch.device, args):
     dataset = PlantDataset(csv_path, get_transforms("test"), class_to_idx=class_to_idx)
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False, pin_memory=torch.cuda.is_available())
     targets, predictions, top3, logits = predict(model, loader, device, split, args.max_batches)
@@ -463,9 +499,20 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
     metrics = {
         "accuracy": accuracy_score(targets, predictions),
         "top3_accuracy": top3_accuracy(targets, top3),
-        "macro_f1": f1_score(targets, predictions, average="macro", zero_division=0),
+        "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
+        "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
+        "tail_macro_recall": recall_score(targets, predictions, labels=tail_class_ids, average="macro", zero_division=0),
         "weighted_f1": f1_score(targets, predictions, average="weighted", zero_division=0),
     }
+    bootstrap = bootstrap_metric_intervals(
+        rows,
+        targets,
+        predictions,
+        class_ids,
+        tail_class_ids,
+        args.bootstrap_samples if split != "train" else 0,
+        args.seed,
+    )
     report = classification_report(targets, predictions, labels=class_ids, target_names=labels, output_dict=True, zero_division=0)
     text_report = classification_report(targets, predictions, labels=class_ids, target_names=labels, zero_division=0)
     matrix = confusion_matrix(targets, predictions, labels=class_ids)
@@ -473,6 +520,8 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
     print(f"{split} accuracy: {metrics['accuracy']:.4f}")
     print(f"{split} top3_accuracy: {metrics['top3_accuracy']:.4f}")
     print(f"{split} macro_f1: {metrics['macro_f1']:.4f}")
+    print(f"{split} macro_recall: {metrics['macro_recall']:.4f}")
+    print(f"{split} tail_macro_recall: {metrics['tail_macro_recall']:.4f}")
     print(f"{split} weighted_f1: {metrics['weighted_f1']:.4f}")
     print(text_report)
 
@@ -481,7 +530,7 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
     uncertainty_table = class_uncertainty_table(matrix, report, labels)
     pd.DataFrame(uncertainty_table).to_csv(split_path(args.output_dir, split, "class_uncertainty.csv"), index=False)
     save_logits_npz(args.output_dir, split, logits, targets, predictions, top3)
-    return rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table
+    return rows, targets, predictions, top3, logits, metrics, bootstrap, report, matrix, source_table, uncertainty_table
 
 
 def main() -> None:
@@ -495,6 +544,8 @@ def main() -> None:
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--calibration-bins", type=int, default=15)
     parser.add_argument("--target-accept-precision", type=float, default=0.95)
+    parser.add_argument("--bootstrap-samples", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     if args.output_dir is None:
@@ -507,13 +558,32 @@ def main() -> None:
     clear_stale_evaluation_artifacts(args.output_dir)
     idx_to_class = {index: label for label, index in class_to_idx.items()}
     labels = [idx_to_class[index] for index in range(len(idx_to_class))]
+    train_counts = Counter(pd.read_csv(args.splits_dir / "train.csv", usecols=["train_label"])["train_label"])
+    tail_labels = sorted(label for label, count in train_counts.items() if count < 600)
+    tail_class_ids = [class_to_idx[label] for label in tail_labels]
+    print(f"tail classes (<600 train images): {tail_labels}")
 
     results = {}
     split_outputs = {}
     test_rows = test_targets = test_predictions = None
     for split in ["train", "val", "test"]:
-        rows, targets, predictions, top3, logits, metrics, report, matrix, source_table, uncertainty_table = evaluate_split(model, split, args.splits_dir / f"{split}.csv", labels, class_to_idx, device, args)
-        results[split] = {"metrics": metrics, "classification_report": report, "source_metrics": source_table, "class_uncertainty": uncertainty_table}
+        rows, targets, predictions, top3, logits, metrics, bootstrap, report, matrix, source_table, uncertainty_table = evaluate_split(
+            model,
+            split,
+            args.splits_dir / f"{split}.csv",
+            labels,
+            class_to_idx,
+            tail_class_ids,
+            device,
+            args,
+        )
+        results[split] = {
+            "metrics": metrics,
+            "bootstrap_ci95": bootstrap,
+            "classification_report": report,
+            "source_metrics": source_table,
+            "class_uncertainty": uncertainty_table,
+        }
         split_outputs[split] = {"rows": rows, "targets": targets, "predictions": predictions, "top3": top3, "logits": logits}
         if split == "test":
             test_rows, test_targets, test_predictions = rows, targets, predictions
