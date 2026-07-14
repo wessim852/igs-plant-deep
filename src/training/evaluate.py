@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from pathlib import Path, PosixPath
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp")
@@ -22,7 +23,7 @@ from torch.utils.data import DataLoader
 from torchvision.models import efficientnet_b3
 from tqdm.auto import tqdm
 
-from dataset import CLASS_TO_IDX, PlantDataset, assert_no_overlap
+from dataset import CLASS_TO_IDX, PlantDataset, assert_no_overlap, isolated_output_dir
 from preprocessing import get_transforms
 
 
@@ -61,15 +62,13 @@ def file_sha256(path: Path) -> str:
 
 
 def load_checkpoint(path: Path, device: torch.device):
-    with torch.serialization.safe_globals([PosixPath]):
+    safe_globals = getattr(torch.serialization, "safe_globals", None)
+    context = safe_globals([PosixPath]) if safe_globals is not None else nullcontext()
+    with context:
         try:
             checkpoint = torch.load(path, map_location=device, weights_only=True)
-        except TypeError:
-            checkpoint = torch.load(path, map_location=device)
-        except Exception as error:
-            if "Weights only load failed" not in str(error):
-                raise
-            checkpoint = torch.load(path, map_location=device, weights_only=False)
+        except TypeError as error:
+            raise RuntimeError("This PyTorch build does not support safe weights-only checkpoint loading") from error
     class_to_idx = checkpoint.get("class_to_idx", CLASS_TO_IDX)
     model = make_model(len(class_to_idx))
     model.load_state_dict(checkpoint["model"])
@@ -283,8 +282,18 @@ def fit_temperature(logits: np.ndarray, targets: list[int], device: torch.device
 
 
 def select_acceptance_threshold(probs: np.ndarray, targets: list[int], target_precision: float) -> dict:
+    if not 0 < target_precision <= 1:
+        raise ValueError("target precision must be in (0, 1]")
     if probs.size == 0:
-        return {"target_precision": target_precision, "threshold": 1.0, "validation_precision": None, "validation_coverage": 0.0, "validation_accepted": 0, "validation_total": 0}
+        return {
+            "target_precision": target_precision,
+            "target_achieved": False,
+            "threshold": None,
+            "validation_precision": None,
+            "validation_coverage": 0.0,
+            "validation_accepted": 0,
+            "validation_total": 0,
+        }
     targets_array = np.asarray(targets)
     confidence = probs.max(axis=1)
     correct = probs.argmax(axis=1) == targets_array
@@ -298,6 +307,7 @@ def select_acceptance_threshold(probs: np.ndarray, targets: list[int], target_pr
         if precision >= target_precision:
             best = {
                 "target_precision": target_precision,
+                "target_achieved": True,
                 "threshold": float(threshold),
                 "validation_precision": precision,
                 "validation_coverage": accepted_count / len(targets_array),
@@ -307,14 +317,13 @@ def select_acceptance_threshold(probs: np.ndarray, targets: list[int], target_pr
             break
     if best is not None:
         return best
-    threshold = float(confidence.max())
-    accepted = confidence >= threshold
     return {
         "target_precision": target_precision,
-        "threshold": threshold,
-        "validation_precision": float(correct[accepted].mean()) if accepted.any() else None,
-        "validation_coverage": float(accepted.mean()),
-        "validation_accepted": int(accepted.sum()),
+        "target_achieved": False,
+        "threshold": None,
+        "validation_precision": None,
+        "validation_coverage": 0.0,
+        "validation_accepted": 0,
         "validation_total": int(len(targets_array)),
     }
 
@@ -332,7 +341,7 @@ def save_prediction_csv(
     raw_probs: np.ndarray,
     calibrated_probs: np.ndarray,
     labels: list[str],
-    threshold: float,
+    threshold: float | None,
 ) -> None:
     records = []
     for index, row in enumerate(rows):
@@ -340,7 +349,13 @@ def save_prediction_csv(
         calibrated_top3_labels, calibrated_top3_scores = topk_labels_and_scores(calibrated_probs[index], labels)
         pred_index = int(calibrated_probs[index].argmax())
         calibrated_confidence = float(calibrated_probs[index, pred_index])
-        auto_accept = calibrated_confidence >= threshold
+        auto_accept = threshold is not None and calibrated_confidence >= threshold
+        if auto_accept:
+            review_reason = ""
+        elif threshold is None:
+            review_reason = "acceptance_target_unattainable"
+        else:
+            review_reason = f"calibrated_confidence_below_{threshold:.6f}"
         records.append(
             {
                 "row_index": index,
@@ -356,7 +371,7 @@ def save_prediction_csv(
                 "top3_raw_scores": ";".join(raw_top3_scores),
                 "raw_top3_labels": ";".join(raw_top3_labels),
                 "auto_accept": auto_accept,
-                "review_reason": "" if auto_accept else f"calibrated_confidence_below_{threshold:.6f}",
+                "review_reason": review_reason,
                 "source": row.get("source", ""),
                 "observation_id": row.get("observation_id", ""),
                 "source_record_id": row.get("source_record_id", ""),
@@ -547,9 +562,16 @@ def main() -> None:
     parser.add_argument("--bootstrap-samples", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.max_batches is not None and args.max_batches <= 0:
+        parser.error("--max-batches must be positive")
+    if not 0 < args.target_accept_precision <= 1:
+        parser.error("--target-accept-precision must be in (0, 1]")
 
     if args.output_dir is None:
         args.output_dir = checkpoint_run_dir(args.checkpoint)
+    args.output_dir = isolated_output_dir(args.output_dir, args.max_batches)
+    if args.max_batches is not None:
+        print(f"smoke artifacts isolated at: {args.output_dir}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     assert_no_overlap(args.splits_dir / "train.csv", args.splits_dir / "val.csv", args.splits_dir / "test.csv")
     device = resolve_device(args.device)
@@ -616,9 +638,14 @@ def main() -> None:
         "acceptance_policy": acceptance_policy,
     }
     acceptance_payload = {**acceptance_policy, "checkpoint": checkpoint_info}
-    for path in {args.output_dir / "temperature_calibration.json", args.checkpoint.parent / "temperature_calibration.json"}:
+    calibration_paths = {args.output_dir / "temperature_calibration.json"}
+    acceptance_paths = {args.output_dir / "acceptance_thresholds.json"}
+    if args.max_batches is None:
+        calibration_paths.add(args.checkpoint.parent / "temperature_calibration.json")
+        acceptance_paths.add(args.checkpoint.parent / "acceptance_thresholds.json")
+    for path in calibration_paths:
         path.write_text(json.dumps(calibration_payload, indent=2) + "\n")
-    for path in {args.output_dir / "acceptance_thresholds.json", args.checkpoint.parent / "acceptance_thresholds.json"}:
+    for path in acceptance_paths:
         path.write_text(json.dumps(acceptance_payload, indent=2) + "\n")
     results["test"]["calibration_before"] = calibration_payload["test_before"]
     results["test"]["calibration_after_temperature"] = calibration_payload["test_after_temperature"]
@@ -626,11 +653,14 @@ def main() -> None:
     results["val"]["calibration_after_temperature"] = calibration_payload["validation_after_temperature"]
     print(f"temperature: {temperature:.4f}")
     print(f"test ECE before/after: {calibration_before['expected_calibration_error']:.4f}/{calibration_after['expected_calibration_error']:.4f}")
-    print(
-        "acceptance threshold: "
-        f"{threshold:.4f} for target precision {args.target_accept_precision:.2f} "
-        f"(val precision={acceptance_policy['validation_precision']}, coverage={acceptance_policy['validation_coverage']:.4f})"
-    )
+    if threshold is None:
+        print(f"acceptance disabled: validation could not achieve precision {args.target_accept_precision:.2f}")
+    else:
+        print(
+            "acceptance threshold: "
+            f"{threshold:.4f} for target precision {args.target_accept_precision:.2f} "
+            f"(val precision={acceptance_policy['validation_precision']}, coverage={acceptance_policy['validation_coverage']:.4f})"
+        )
 
     phenology = phenology_table(test_rows, test_targets, test_predictions, idx_to_class)
     print("phenology-stratified accuracy")

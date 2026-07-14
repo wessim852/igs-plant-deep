@@ -6,6 +6,7 @@ import json
 import os
 import random
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path, PosixPath
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp")
@@ -21,7 +22,7 @@ from torch.nn import functional as F
 from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
 from tqdm.auto import tqdm
 
-from dataset import build_dataloaders
+from dataset import build_dataloaders, isolated_output_dir
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,6 +112,8 @@ def class_balanced_weights(class_counts: torch.Tensor, beta: float) -> torch.Ten
     if not 0 <= beta < 1:
         raise ValueError("class balance beta must be in [0, 1)")
     counts = class_counts.float()
+    if torch.any(counts <= 0):
+        raise ValueError("Class-balanced loss requires positive class counts")
     weights = (1 - beta) / (1 - torch.pow(beta, counts)) if beta else torch.ones_like(counts)
     return weights / weights.mean()
 
@@ -182,7 +185,7 @@ def run_epoch(
         "loss": running_loss / max(1, seen),
         "accuracy": correct / max(1, seen),
         "top3_accuracy": top3 / max(1, seen),
-        "macro_f1": f1_score(targets, predictions, average="macro", zero_division=0) if targets else 0.0,
+        "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
         "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
         "tail_macro_recall": recall_score(targets, predictions, labels=tail_class_ids, average="macro", zero_division=0) if targets else 0.0,
     }
@@ -213,15 +216,13 @@ def save_checkpoint(path: Path, model, class_to_idx, val_macro_f1: float, args) 
 
 
 def load_model_state(path: Path, model, device) -> None:
-    with torch.serialization.safe_globals([PosixPath]):
+    safe_globals = getattr(torch.serialization, "safe_globals", None)
+    context = safe_globals([PosixPath]) if safe_globals is not None else nullcontext()
+    with context:
         try:
             checkpoint = torch.load(path, map_location=device, weights_only=True)
-        except TypeError:
-            checkpoint = torch.load(path, map_location=device)
-        except Exception as error:
-            if "Weights only load failed" not in str(error):
-                raise
-            checkpoint = torch.load(path, map_location=device, weights_only=False)
+        except TypeError as error:
+            raise RuntimeError("This PyTorch build does not support safe weights-only checkpoint loading") from error
     model.load_state_dict(checkpoint["model"])
 
 
@@ -387,8 +388,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.early_stopping_patience <= 0:
         parser.error("--early-stopping-patience must be positive")
+    if args.max_batches is not None and args.max_batches <= 0:
+        parser.error("--max-batches must be positive")
 
     set_seed(args.seed)
+    args.output_dir = isolated_output_dir(args.output_dir, args.max_batches)
+    if args.max_batches is not None:
+        print(f"smoke artifacts isolated at: {args.output_dir}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     clear_stale_evaluation_artifacts(args.output_dir)
     print(f"seed: {args.seed}")

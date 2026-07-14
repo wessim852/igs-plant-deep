@@ -67,6 +67,16 @@ def cap_class_groups(rows: list[dict[str, str]], label: str, cap: int, seed: int
     return sorted(kept, key=lambda row: row["local_path"])
 
 
+def prepare_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        {
+            **{key: value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") for key, value in row.items()},
+            "sample_weight": "",
+        }
+        for row in rows
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=INPUT)
@@ -103,12 +113,9 @@ def main() -> None:
 
     assert_no_group_overlap(splits)
     train_rows = cap_class_groups(splits["train"], "olive", args.olive_train_cap, args.seed)
-    train_rows = [
-        {**{key: value.replace("\n", " ").replace("\r", " ") for key, value in row.items()}, "sample_weight": ""}
-        for row in train_rows
-    ]
-    val_rows = [{**row, "sample_weight": ""} for row in splits["val"]]
-    test_rows = [{**row, "sample_weight": ""} for row in splits["test"]]
+    train_rows = prepare_rows(train_rows)
+    val_rows = prepare_rows(splits["val"])
+    test_rows = prepare_rows(splits["test"])
     fieldnames = list(rows[0].keys()) + ["split", "sample_weight"]
 
     write_rows(args.output_dir / "train.csv", train_rows, fieldnames)

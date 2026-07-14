@@ -74,15 +74,28 @@ def save_label_encoder(path: Path) -> dict[str, int]:
 
 
 def assert_no_overlap(*csv_paths: Path) -> None:
-    seen = {}
+    seen = {"group": {}, "sha256": {}, "phash": {}, "dup_cluster_id": {}}
     for csv_path in csv_paths:
         split = csv_path.stem
         with csv_path.open(newline="", encoding="utf-8") as file:
             for row in csv.DictReader(file):
-                group = f"{row.get('source', '')}:{row.get('source_record_id') or row.get('observation_id') or row.get('local_path')}"
-                previous = seen.setdefault(group, split)
-                if previous != split:
-                    raise RuntimeError(f"group overlap: {group} in {previous} and {split}")
+                values = {
+                    "group": f"{row.get('source', '')}:{row.get('source_record_id') or row.get('observation_id') or row.get('local_path')}",
+                    "sha256": row.get("sha256", ""),
+                    "phash": row.get("phash", ""),
+                    "dup_cluster_id": row.get("dup_cluster_id", ""),
+                }
+                for kind, value in values.items():
+                    if not value:
+                        continue
+                    previous = seen[kind].setdefault(value, split)
+                    if previous != split:
+                        raise RuntimeError(f"{kind} overlap: {value} in {previous} and {split}")
+
+
+def isolated_output_dir(output_dir: Path, max_batches: int | None) -> Path:
+    output_dir = Path(output_dir)
+    return output_dir / "smoke" if max_batches is not None and output_dir.name != "smoke" else output_dir
 
 
 def build_dataloaders(
