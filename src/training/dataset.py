@@ -26,22 +26,38 @@ warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
 
 class PlantDataset(Dataset):
-    def __init__(self, csv_path: Path, transform=None, verify_images: bool = True, class_to_idx: dict[str, int] | None = None):
+    def __init__(
+        self,
+        csv_path: Path,
+        transform=None,
+        verify_images: bool = True,
+        class_to_idx: dict[str, int] | None = None,
+        strict: bool = True,
+    ):
         self.csv_path = Path(csv_path)
         self.transform = transform
         self.class_to_idx = class_to_idx or CLASS_TO_IDX
         frame = pd.read_csv(self.csv_path, low_memory=False)
         rows = frame.to_dict("records")
         self.rows = []
+        rejected = []
         for row in rows:
             path = ROOT / str(row["local_path"])
-            if not path.exists() or row["train_label"] not in self.class_to_idx:
-                print(f"skip missing/unknown: {path}")
+            if not path.is_file():
+                rejected.append(f"missing: {path}")
+                continue
+            if row["train_label"] not in self.class_to_idx:
+                rejected.append(f"unknown label {row['train_label']!r}: {path}")
                 continue
             if verify_images and not is_valid_image(path):
-                print(f"skip corrupt: {path}")
+                rejected.append(f"corrupt: {path}")
                 continue
             self.rows.append(row)
+        if rejected and strict:
+            preview = "; ".join(rejected[:3])
+            raise RuntimeError(f"{self.csv_path} contains {len(rejected)} invalid rows: {preview}")
+        for message in rejected:
+            print(f"skip {message}")
 
     def __len__(self):
         return len(self.rows)

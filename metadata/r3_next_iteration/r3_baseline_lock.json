@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "created_at_utc": "2026-07-15T09:04:28.473725+00:00",
+  "git_commit": "62c3121b46deca8433b46c9bb6f0eb3f339186c5",
+  "run_name": "r3_trivial",
+  "run_directory": "outputs/efficientnet_b3_40class_v3/r3_trivial",
+  "artifacts": {
+    "checkpoint": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/checkpoints/best_model.pt",
+      "size_bytes": 43589455,
+      "sha256": "052b7ce2fe4029ce59ff29327a569a86b1606a8f7a1457c1db46a1e14fe3dded"
+    },
+    "checkpoint_temperature": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/checkpoints/temperature_calibration.json",
+      "size_bytes": 3746,
+      "sha256": "9ba47aafc80b2fdf08ee170dc2309909229f930ce27c748e84f7e6c96026cd11"
+    },
+    "evaluation_report": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/evaluation_report.json",
+      "size_bytes": 89816,
+      "sha256": "7c10cac49b8053526df175e61cf7d2df712f61014356429cd8186bfbbebaa9be"
+    },
+    "label_encoder": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/label_encoder.json",
+      "size_bytes": 721,
+      "sha256": "2a04abb0f744989246478496a1d8bf5588afdf0d0360833b62d60e392f75fa72"
+    },
+    "test_predictions": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/predictions_calibrated.csv",
+      "size_bytes": 2449967,
+      "sha256": "1539e7685b73e9d5efa23ca61479763d49d3b83db3c35da070da686d23da21b1"
+    },
+    "validation_predictions": {
+      "path": "outputs/efficientnet_b3_40class_v3/r3_trivial/val_predictions_calibrated.csv",
+      "size_bytes": 2449353,
+      "sha256": "08f535bc9d38aa37d46a508fb60980ab0851da0b29fe97c61d190fe66424c5ae"
+    }
+  },
+  "splits": {
+    "train": {
+      "path": "splits/train.csv",
+      "size_bytes": 18341120,
+      "sha256": "0912931f712d600d72b77812c1d7199eab12de7e7e23047d0fb3d468b2f9d9c7",
+      "rows": 32522,
+      "observation_groups": 31502,
+      "class_counts": {
+        "aloe_vera": 795,
+        "apricot": 566,
+        "areca_palm": 391,
+        "basil": 395,
+        "bay_laurel": 791,
+        "bougainvillea": 799,
+        "cactus": 796,
+        "camellia_japonica": 656,
+        "chamomile": 795,
+        "citrus": 746,
+        "damask_rose": 96,
+        "fig": 1506,
+        "grapevine": 1506,
+        "hibiscus": 791,
+        "lavender": 786,
+        "lemon_balm": 790,
+        "mint": 786,
+        "monstera": 792,
+        "mulberry": 793,
+        "oleander": 795,
+        "olive": 2000,
+        "orchid": 789,
+        "peace_lily": 459,
+        "peperomia": 795,
+        "pepper": 1449,
+        "plum": 785,
+        "pomegranate": 787,
+        "potato": 1495,
+        "rose": 788,
+        "rosemary": 792,
+        "rubber_plant": 511,
+        "scented_geranium": 192,
+        "snake_plant": 648,
+        "spider_plant": 545,
+        "strawberry": 436,
+        "thyme": 767,
+        "tomato": 1500,
+        "tulip": 785,
+        "wheat": 1429,
+        "zz_plant": 199
+      }
+    },
+    "val": {
+      "path": "splits/val.csv",
+      "size_bytes": 4298980,
+      "sha256": "9665f8fc80eb328aea038e28996d4fdbcddc66199e6ed4dafe805dfa90a157b1",
+      "rows": 7624,
+      "observation_groups": 6962,
+      "class_counts": {
+        "aloe_vera": 159,
+        "apricot": 113,
+        "areca_palm": 78,
+        "basil": 80,
+        "bay_laurel": 158,
+        "bougainvillea": 160,
+        "cactus": 159,
+        "camellia_japonica": 131,
+        "chamomile": 158,
+        "citrus": 149,
+        "damask_rose": 19,
+        "fig": 301,
+        "grapevine": 301,
+        "hibiscus": 158,
+        "lavender": 157,
+        "lemon_balm": 158,
+        "mint": 158,
+        "monstera": 159,
+        "mulberry": 159,
+        "oleander": 159,
+        "olive": 1519,
+        "orchid": 157,
+        "peace_lily": 92,
+        "peperomia": 160,
+        "pepper": 290,
+        "plum": 157,
+        "pomegranate": 157,
+        "potato": 298,
+        "rose": 158,
+        "rosemary": 159,
+        "rubber_plant": 103,
+        "scented_geranium": 39,
+        "snake_plant": 129,
+        "spider_plant": 109,
+        "strawberry": 88,
+        "thyme": 153,
+        "tomato": 300,
+        "tulip": 157,
+        "wheat": 285,
+        "zz_plant": 40
+      }
+    },
+    "test": {
+      "path": "splits/test.csv",
+      "size_bytes": 4303604,
+      "sha256": "b174ad238e28e9c084d9d0db930776b87bc72e69506ac04f56d29c39376d5921",
+      "rows": 7624,
+      "observation_groups": 6963,
+      "class_counts": {
+        "aloe_vera": 159,
+        "apricot": 113,
+        "areca_palm": 78,
+        "basil": 80,
+        "bay_laurel": 158,
+        "bougainvillea": 160,
+        "cactus": 159,
+        "camellia_japonica": 131,
+        "chamomile": 159,
+        "citrus": 149,
+        "damask_rose": 19,
+        "fig": 301,
+        "grapevine": 302,
+        "hibiscus": 158,
+        "lavender": 157,
+        "lemon_balm": 159,
+        "mint": 158,
+        "monstera": 159,
+        "mulberry": 159,
+        "oleander": 159,
+        "olive": 1518,
+        "orchid": 158,
+        "peace_lily": 91,
+        "peperomia": 159,
+        "pepper": 290,
+        "plum": 157,
+        "pomegranate": 157,
+        "potato": 299,
+        "rose": 158,
+        "rosemary": 159,
+        "rubber_plant": 102,
+        "scented_geranium": 38,
+        "snake_plant": 129,
+        "spider_plant": 108,
+        "strawberry": 88,
+        "thyme": 153,
+        "tomato": 300,
+        "tulip": 157,
+        "wheat": 286,
+        "zz_plant": 40
+      }
+    }
+  },
+  "metrics": {
+    "train": {
+      "accuracy": 0.989422544738946,
+      "top3_accuracy": 0.9944037882049075,
+      "macro_f1": 0.9876639832545357,
+      "macro_recall": 0.9879381498102477,
+      "tail_macro_recall": 0.9899577610881265,
+      "weighted_f1": 0.9894108069162864
+    },
+    "val": {
+      "accuracy": 0.9188090241343126,
+      "top3_accuracy": 0.9648478488982162,
+      "macro_f1": 0.9047272049460879,
+      "macro_recall": 0.9063873251738233,
+      "tail_macro_recall": 0.9029927737279746,
+      "weighted_f1": 0.9188634741028677
+    },
+    "test": {
+      "accuracy": 0.9133001049317944,
+      "top3_accuracy": 0.9657660020986358,
+      "macro_f1": 0.8888855411777496,
+      "macro_recall": 0.892303783090826,
+      "tail_macro_recall": 0.8607828523905333,
+      "weighted_f1": 0.9134384699031579
+    }
+  },
+  "calibration": {
+    "temperature": 0.6246466636657715,
+    "test_ece": 0.01192729429467096,
+    "validation_ece": 0.011415516472181895
+  },
+  "test_predictions": {
+    "rows": 7624,
+    "correct": 6963,
+    "wrong": 661
+  },
+  "policy": {
+    "validation_and_test_are_frozen": true,
+    "new_samples_must_be_staged_outside_existing_splits": true,
+    "do_not_rerun_global_split_after_collection": true,
+    "validation_is_for_model_selection": true,
+    "test_is_for_final_candidate_evaluation_only": true
+  }
+}

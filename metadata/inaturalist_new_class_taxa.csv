@@ -1,0 +1,34 @@
+label,requested_name,requested_rank,taxon_id,resolved_name,resolved_rank,is_active,quality_totals
+aloe_vera,Aloe vera,species,126882,Aloe vera,species,True,research:262;needs_id:106;casual:736
+apricot,Prunus armeniaca,species,135331,Prunus armeniaca,species,True,research:245;needs_id:207;casual:243
+areca_palm,Chrysalidocarpus lutescens,species,276548,Chrysalidocarpus lutescens,species,True,research:78;needs_id:30;casual:329
+basil,Ocimum basilicum,species,61398,Ocimum basilicum,species,True,research:45;needs_id:75;casual:338
+bay_laurel,Laurus nobilis,species,54759,Laurus nobilis,species,True,research:1187;needs_id:272;casual:320
+bougainvillea,Bougainvillea,genus,53804,Bougainvillea,genus,True,research:169;needs_id:543;casual:2868
+cactus,Cactaceae,family,47903,Cactaceae,family,True,research:194511;needs_id:35326;casual:10884
+camellia_japonica,Camellia japonica,species,83056,Camellia japonica,species,True,research:121;needs_id:115;casual:574
+chamomile,Matricaria chamomilla,species,77965,Matricaria chamomilla,species,True,research:1541;needs_id:263;casual:56
+chamomile,Chamaemelum nobile,species,143243,Chamaemelum nobile,species,True,research:97;needs_id:60;casual:19
+damask_rose,Rosa × damascena,hybrid,1455863,Rosa × damascena,hybrid,True,research:5;needs_id:8;casual:6
+hibiscus,Hibiscus,genus,48891,Hibiscus,genus,True,research:9404;needs_id:2890;casual:4438
+lavender,Lavandula,genus,61905,Lavandula,genus,True,research:2090;needs_id:486;casual:1607
+lemon_balm,Melissa officinalis,species,59901,Melissa officinalis,species,True,research:1066;needs_id:786;casual:175
+mint,Mentha,genus,54570,Mentha,genus,True,research:8038;needs_id:6752;casual:738
+monstera,Monstera,genus,122522,Monstera,genus,True,research:1319;needs_id:435;casual:611
+mulberry,Morus,genus,56091,Morus,genus,True,research:4578;needs_id:7125;casual:915
+oleander,Nerium oleander,species,47563,Nerium oleander,species,True,research:1200;needs_id:17;casual:1683
+orchid,Orchidaceae,family,47217,Orchidaceae,family,True,research:229017;needs_id:64961;casual:6895
+peace_lily,Spathiphyllum,genus,206271,Spathiphyllum,genus,True,research:58;needs_id:147;casual:355
+peperomia,Peperomia,genus,123622,Peperomia,genus,True,research:2853;needs_id:2478;casual:276
+plum,Prunus domestica,species,63735,Prunus domestica,species,True,research:220;needs_id:701;casual:290
+pomegranate,Punica granatum,species,58300,Punica granatum,species,True,research:555;needs_id:17;casual:761
+rose,Rosa,genus,53438,Rosa,genus,True,research:26549;needs_id:30233;casual:5005
+rosemary,Salvia rosmarinus,species,636795,Salvia rosmarinus,species,True,research:1354;needs_id:46;casual:1180
+rubber_plant,Ficus elastica,species,126507,Ficus elastica,species,True,research:118;needs_id:96;casual:411
+scented_geranium,Pelargonium graveolens,species,127298,Pelargonium graveolens,species,True,research:16;needs_id:11;casual:155
+snake_plant,Sansevieria trifasciata,species,67710,Sansevieria trifasciata,species,True,research:158;needs_id:33;casual:629
+spider_plant,Chlorophytum comosum,species,322492,Chlorophytum comosum,species,True,research:190;needs_id:49;casual:433
+strawberry,Fragaria × ananassa,hybrid,55366,Fragaria × ananassa,hybrid,True,research:229;needs_id:71;casual:228
+thyme,Thymus vulgaris,species,85469,Thymus vulgaris,species,True,research:633;needs_id:195;casual:158
+tulip,Tulipa,genus,55800,Tulipa,genus,True,research:3100;needs_id:828;casual:1641
+zz_plant,Zamioculcas zamiifolia,species,367277,Zamioculcas zamiifolia,species,True,research:9;needs_id:2;casual:162

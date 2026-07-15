@@ -34,6 +34,7 @@ STALE_EVALUATION_ARTIFACTS = [
     "train_confusion_matrix.png",
     "val_confusion_matrix.csv",
     "val_confusion_matrix.png",
+    "acceptance_thresholds.json",
 ]
 
 
@@ -281,53 +282,6 @@ def fit_temperature(logits: np.ndarray, targets: list[int], device: torch.device
     return float(log_temperature.detach().exp().clamp(1e-3, 100.0).cpu())
 
 
-def select_acceptance_threshold(probs: np.ndarray, targets: list[int], target_precision: float) -> dict:
-    if not 0 < target_precision <= 1:
-        raise ValueError("target precision must be in (0, 1]")
-    if probs.size == 0:
-        return {
-            "target_precision": target_precision,
-            "target_achieved": False,
-            "threshold": None,
-            "validation_precision": None,
-            "validation_coverage": 0.0,
-            "validation_accepted": 0,
-            "validation_total": 0,
-        }
-    targets_array = np.asarray(targets)
-    confidence = probs.max(axis=1)
-    correct = probs.argmax(axis=1) == targets_array
-    best = None
-    for threshold in sorted(np.unique(confidence)):
-        accepted = confidence >= threshold
-        accepted_count = int(accepted.sum())
-        if not accepted_count:
-            continue
-        precision = float(correct[accepted].mean())
-        if precision >= target_precision:
-            best = {
-                "target_precision": target_precision,
-                "target_achieved": True,
-                "threshold": float(threshold),
-                "validation_precision": precision,
-                "validation_coverage": accepted_count / len(targets_array),
-                "validation_accepted": accepted_count,
-                "validation_total": int(len(targets_array)),
-            }
-            break
-    if best is not None:
-        return best
-    return {
-        "target_precision": target_precision,
-        "target_achieved": False,
-        "threshold": None,
-        "validation_precision": None,
-        "validation_coverage": 0.0,
-        "validation_accepted": 0,
-        "validation_total": int(len(targets_array)),
-    }
-
-
 def topk_labels_and_scores(probs: np.ndarray, labels: list[str], k: int = 3) -> tuple[list[str], list[str]]:
     order = np.argsort(-probs)[: min(k, len(probs))]
     return [labels[index] for index in order], [f"{float(probs[index]):.6f}" for index in order]
@@ -341,7 +295,7 @@ def save_prediction_csv(
     raw_probs: np.ndarray,
     calibrated_probs: np.ndarray,
     labels: list[str],
-    threshold: float | None,
+    checkpoint_sha256: str,
 ) -> None:
     records = []
     for index, row in enumerate(rows):
@@ -349,29 +303,20 @@ def save_prediction_csv(
         calibrated_top3_labels, calibrated_top3_scores = topk_labels_and_scores(calibrated_probs[index], labels)
         pred_index = int(calibrated_probs[index].argmax())
         calibrated_confidence = float(calibrated_probs[index, pred_index])
-        auto_accept = threshold is not None and calibrated_confidence >= threshold
-        if auto_accept:
-            review_reason = ""
-        elif threshold is None:
-            review_reason = "acceptance_target_unattainable"
-        else:
-            review_reason = f"calibrated_confidence_below_{threshold:.6f}"
         records.append(
             {
                 "row_index": index,
+                "checkpoint_sha256": checkpoint_sha256,
                 "local_path": row.get("local_path", ""),
                 "true_label": labels[targets[index]],
                 "pred_label": labels[pred_index],
                 "correct": labels[targets[index]] == labels[pred_index],
                 "raw_confidence": float(raw_probs[index].max()),
                 "calibrated_confidence": calibrated_confidence,
-                "confidence": calibrated_confidence,
                 "top3_labels": ";".join(calibrated_top3_labels),
                 "top3_calibrated_scores": ";".join(calibrated_top3_scores),
                 "top3_raw_scores": ";".join(raw_top3_scores),
                 "raw_top3_labels": ";".join(raw_top3_labels),
-                "auto_accept": auto_accept,
-                "review_reason": review_reason,
                 "source": row.get("source", ""),
                 "observation_id": row.get("observation_id", ""),
                 "source_record_id": row.get("source_record_id", ""),
@@ -551,21 +496,22 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--splits-dir", type=Path, default=ROOT / "splits")
-    parser.add_argument("--checkpoint", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v1" / "checkpoints" / "best_model.pt")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=ROOT / "outputs" / "efficientnet_b3_40class_v3" / "r3_trivial" / "checkpoints" / "best_model.pt",
+    )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--calibration-bins", type=int, default=15)
-    parser.add_argument("--target-accept-precision", type=float, default=0.95)
     parser.add_argument("--bootstrap-samples", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if args.max_batches is not None and args.max_batches <= 0:
         parser.error("--max-batches must be positive")
-    if not 0 < args.target_accept_precision <= 1:
-        parser.error("--target-accept-precision must be in (0, 1]")
 
     if args.output_dir is None:
         args.output_dir = checkpoint_run_dir(args.checkpoint)
@@ -578,6 +524,8 @@ def main() -> None:
     model, class_to_idx = load_checkpoint(args.checkpoint, device)
     validate_checkpoint_labels(args.splits_dir, class_to_idx)
     clear_stale_evaluation_artifacts(args.output_dir)
+    if args.max_batches is None:
+        (args.checkpoint.parent / "acceptance_thresholds.json").unlink(missing_ok=True)
     idx_to_class = {index: label for label, index in class_to_idx.items()}
     labels = [idx_to_class[index] for index in range(len(idx_to_class))]
     train_counts = Counter(pd.read_csv(args.splits_dir / "train.csv", usecols=["train_label"])["train_label"])
@@ -623,11 +571,27 @@ def main() -> None:
     save_calibration_artifacts(args.output_dir, "calibration_before", calibration_before)
     save_calibration_artifacts(args.output_dir, "calibration_after_temperature", calibration_after)
 
-    acceptance_policy = select_acceptance_threshold(val_calibrated_probs, split_outputs["val"]["targets"], args.target_accept_precision)
-    threshold = acceptance_policy["threshold"]
-    save_prediction_csv(args.output_dir, "val", split_outputs["val"]["rows"], split_outputs["val"]["targets"], val_raw_probs, val_calibrated_probs, labels, threshold)
-    save_prediction_csv(args.output_dir, "test", split_outputs["test"]["rows"], split_outputs["test"]["targets"], test_raw_probs, test_calibrated_probs, labels, threshold)
     checkpoint_info = {"path": str(args.checkpoint.resolve()), "sha256": file_sha256(args.checkpoint)}
+    save_prediction_csv(
+        args.output_dir,
+        "val",
+        split_outputs["val"]["rows"],
+        split_outputs["val"]["targets"],
+        val_raw_probs,
+        val_calibrated_probs,
+        labels,
+        checkpoint_info["sha256"],
+    )
+    save_prediction_csv(
+        args.output_dir,
+        "test",
+        split_outputs["test"]["rows"],
+        split_outputs["test"]["targets"],
+        test_raw_probs,
+        test_calibrated_probs,
+        labels,
+        checkpoint_info["sha256"],
+    )
     calibration_payload = {
         "checkpoint": checkpoint_info,
         "temperature": temperature,
@@ -635,32 +599,19 @@ def main() -> None:
         "validation_after_temperature": {key: value for key, value in val_calibration_after.items() if key != "bin_rows"},
         "test_before": {key: value for key, value in calibration_before.items() if key != "bin_rows"},
         "test_after_temperature": {key: value for key, value in calibration_after.items() if key != "bin_rows"},
-        "acceptance_policy": acceptance_policy,
     }
-    acceptance_payload = {**acceptance_policy, "checkpoint": checkpoint_info}
     calibration_paths = {args.output_dir / "temperature_calibration.json"}
-    acceptance_paths = {args.output_dir / "acceptance_thresholds.json"}
     if args.max_batches is None:
         calibration_paths.add(args.checkpoint.parent / "temperature_calibration.json")
-        acceptance_paths.add(args.checkpoint.parent / "acceptance_thresholds.json")
     for path in calibration_paths:
         path.write_text(json.dumps(calibration_payload, indent=2) + "\n")
-    for path in acceptance_paths:
-        path.write_text(json.dumps(acceptance_payload, indent=2) + "\n")
     results["test"]["calibration_before"] = calibration_payload["test_before"]
     results["test"]["calibration_after_temperature"] = calibration_payload["test_after_temperature"]
     results["val"]["calibration_before"] = calibration_payload["validation_before"]
     results["val"]["calibration_after_temperature"] = calibration_payload["validation_after_temperature"]
     print(f"temperature: {temperature:.4f}")
     print(f"test ECE before/after: {calibration_before['expected_calibration_error']:.4f}/{calibration_after['expected_calibration_error']:.4f}")
-    if threshold is None:
-        print(f"acceptance disabled: validation could not achieve precision {args.target_accept_precision:.2f}")
-    else:
-        print(
-            "acceptance threshold: "
-            f"{threshold:.4f} for target precision {args.target_accept_precision:.2f} "
-            f"(val precision={acceptance_policy['validation_precision']}, coverage={acceptance_policy['validation_coverage']:.4f})"
-        )
+    print("saved raw and calibrated confidence; automatic acceptance is disabled")
 
     phenology = phenology_table(test_rows, test_targets, test_predictions, idx_to_class)
     print("phenology-stratified accuracy")

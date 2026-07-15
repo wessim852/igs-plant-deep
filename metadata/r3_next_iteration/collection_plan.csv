@@ -1,0 +1,10 @@
+target_label,scientific_names,current_train_images,recommended_additions_min,recommended_additions_max,priority,audit_gate,plantclef_images,plantclef_observations,licensed_new_observations,shortlisted_images,next_action
+damask_rose,Rosa x damascena,96,400,600,primary,false,0,0,0,0,use_another_source
+apricot,Prunus armeniaca,566,300,500,primary,false,514,508,507,500,download_and_quality_audit
+plum,Prunus domestica,785,300,500,primary,false,501,501,501,500,download_and_quality_audit
+hibiscus,Hibiscus syriacus;Hibiscus moscheutos;Hibiscus trionum,791,250,250,primary,false,1184,1133,1133,250,download_and_quality_audit
+aloe_vera,Aloe vera,795,200,300,primary,true,389,388,388,300,audit_labels_before_download
+scented_geranium,Pelargonium graveolens,192,0,0,coverage_audit,false,364,362,362,0,coverage_available_no_collection_target
+zz_plant,Zamioculcas zamiifolia,199,0,0,coverage_audit,false,0,0,0,0,use_another_source
+basil,Ocimum basilicum,395,0,0,coverage_audit,false,0,0,0,0,use_another_source
+rubber_plant,Ficus elastica,511,0,0,coverage_audit,false,343,340,338,0,coverage_available_no_collection_target

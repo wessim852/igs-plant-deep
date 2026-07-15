@@ -24,10 +24,12 @@ def read_rows(path: Path) -> list[dict[str, str]]:
 
 def write_rows(path: Path, rows: list[dict[str, str]], fieldnames: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as file:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({field: row.get(field, "") for field in fieldnames} for row in rows)
+    temporary.replace(path)
 
 
 def group_id(row: dict[str, str]) -> str:
@@ -77,13 +79,64 @@ def prepare_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     ]
 
 
+def extend_training_split(input_path: Path, output_dir: Path, source: str) -> None:
+    cleaned_rows = read_rows(input_path)
+    splits = {name: read_rows(output_dir / f"{name}.csv") for name in ("train", "val", "test")}
+    assert_no_group_overlap(splits)
+
+    assigned_paths = {row["local_path"] for rows in splits.values() for row in rows}
+    assigned_groups = {group_id(row) for rows in splits.values() for row in rows}
+    cluster_by_path = {row["local_path"]: row.get("dup_cluster_id", "") for row in cleaned_rows}
+    assigned_clusters = {cluster_by_path[path] for path in assigned_paths if cluster_by_path.get(path)}
+
+    additions = [
+        row
+        for row in cleaned_rows
+        if row.get("keep") == "true"
+        and row.get("source") == source
+        and row.get("train_label") in CLASSES
+        and row.get("local_path") not in assigned_paths
+        and group_id(row) not in assigned_groups
+        and row.get("dup_cluster_id", "") not in assigned_clusters
+        and (ROOT / row.get("local_path", "")).is_file()
+    ]
+    if not additions:
+        print("train split unchanged: no new eligible images")
+        return
+
+    additions = prepare_rows([{**row, "split": "train"} for row in additions])
+    updated_train = sorted([*splits["train"], *additions], key=lambda row: row["local_path"])
+    assert_no_group_overlap({"train": updated_train, "val": splits["val"], "test": splits["test"]})
+    if not splits["train"]:
+        raise RuntimeError("cannot extend an empty training split")
+    fieldnames = list(splits["train"][0])
+    fieldnames.extend(
+        field
+        for field in additions[0]
+        if field not in fieldnames
+    )
+    write_rows(output_dir / "train.csv", updated_train, fieldnames)
+    print(f"train split extended by {len(additions)} images")
+    print(dict(sorted(Counter(row["train_label"] for row in additions).items())))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=INPUT)
     parser.add_argument("--output-dir", type=Path, default=SPLITS)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--olive-train-cap", type=int, default=2000)
+    parser.add_argument(
+        "--extend-train-only",
+        action="store_true",
+        help="append new deduplicated rows to train without changing validation or test",
+    )
+    parser.add_argument("--extend-source", default="plantclef", help="source to append with --extend-train-only")
     args = parser.parse_args()
+
+    if args.extend_train_only:
+        extend_training_split(args.input, args.output_dir, args.extend_source)
+        return
 
     rows = [
         row
