@@ -50,6 +50,7 @@ SOURCE_TO_TRAIN_LABEL = {
     "pepper": "pepper",
     "grapevine": "grapevine",
     "grape": "grapevine",
+    "citrus": "citrus",
     "lemon": "citrus",
     "orange": "citrus",
     "mandarin_clementine": "citrus",

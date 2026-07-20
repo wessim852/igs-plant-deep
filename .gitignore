@@ -27,4 +27,6 @@ RESULTS.md
 src/download-allsources.py
 src/download_remaining.py
 src/data/download_*.py
+!src/data/download_new_inaturalist.py
+!src/data/download_basil_citrus_inaturalist.py
 src/fig-leaf.py
