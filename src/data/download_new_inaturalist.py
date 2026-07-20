@@ -124,9 +124,7 @@ def normalize_license(value: str | None) -> str | None:
 
 def is_allowed_license(value: str | None) -> bool:
     normalized = normalize_license(value)
-    if not normalized or "-nc" in normalized or "-nd" in normalized:
-        return False
-    return normalized in ALLOWED_LICENSES
+    return bool(normalized and normalized in ALLOWED_LICENSES)
 
 
 def request_json(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:

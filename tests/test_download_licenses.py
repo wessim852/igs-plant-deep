@@ -1,0 +1,26 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src" / "data"))
+
+import download_new_inaturalist as downloader
+
+
+class DownloadLicenseTests(unittest.TestCase):
+    def test_noncommercial_license_can_be_enabled_explicitly(self) -> None:
+        with patch.object(downloader, "ALLOWED_LICENSES", {"cc0", "cc-by"}):
+            self.assertFalse(downloader.is_allowed_license("cc-by-nc"))
+
+        with patch.object(downloader, "ALLOWED_LICENSES", {"cc0", "cc-by", "cc-by-nc"}):
+            self.assertTrue(downloader.is_allowed_license("cc-by-nc"))
+            self.assertFalse(downloader.is_allowed_license("cc-by-nd"))
+
+
+if __name__ == "__main__":
+    unittest.main()
