@@ -21,6 +21,12 @@ class DownloadLicenseTests(unittest.TestCase):
             self.assertTrue(downloader.is_allowed_license("cc-by-nc"))
             self.assertFalse(downloader.is_allowed_license("cc-by-nd"))
 
+    def test_observation_params_include_phenology_filter(self) -> None:
+        params = downloader.observation_params(123, "research", ["flowering", "fruiting"])
+
+        self.assertEqual(params["term_id"], 12)
+        self.assertEqual(params["term_value_id"], "13,14")
+
 
 if __name__ == "__main__":
     unittest.main()

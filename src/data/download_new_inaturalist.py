@@ -32,6 +32,12 @@ MAX_PHOTOS_PER_OBSERVATION = 1
 ALLOWED_LICENSES = {"cc0", "cc-by", "cc-by-sa"}
 DEFAULT_QUALITY_GRADES = ["research", "needs_id", "casual"]
 HEADERS = {"User-Agent": "tunisia-plant-classification-dataset/1.0"}
+PHENOLOGY_VALUES = {
+    "flowering": 13,
+    "fruiting": 14,
+    "flower_budding": 15,
+    "no_evidence": 21,
+}
 
 MANIFEST_COLUMNS = [
     "image_id",
@@ -71,7 +77,7 @@ TARGET_TAXA = [
     TaxonSpec("aloe_vera", "Aloe vera", "species"),
     TaxonSpec("apricot", "Prunus armeniaca", "species"),
     TaxonSpec("areca_palm", "Chrysalidocarpus lutescens", "species"),
-    TaxonSpec("basil", "Ocimum basilicum", "species"),
+    TaxonSpec("basil", "Ocimum", "genus", 61399),
     TaxonSpec("bay_laurel", "Laurus nobilis", "species"),
     TaxonSpec("bougainvillea", "Bougainvillea", "genus"),
     TaxonSpec("cactus", "Cactaceae", "family", 47903),
@@ -79,6 +85,8 @@ TARGET_TAXA = [
     TaxonSpec("chamomile", "Matricaria chamomilla", "species"),
     TaxonSpec("chamomile", "Chamaemelum nobile", "species"),
     TaxonSpec("damask_rose", "Rosa × damascena", "hybrid", 1455863),
+    TaxonSpec("fig", "Ficus carica", "species"),
+    TaxonSpec("grapevine", "Vitis vinifera", "species"),
     TaxonSpec("hibiscus", "Hibiscus", "genus"),
     TaxonSpec("lavender", "Lavandula", "genus"),
     TaxonSpec("lemon_balm", "Melissa officinalis", "species"),
@@ -335,16 +343,29 @@ def save_image(image_bytes: bytes, label: str, image_id: str, content_type: str,
     return path
 
 
-def observation_total(taxon_id: int, quality_grade: str) -> int:
+def observation_params(taxon_id: int, quality_grade: str, phenology: list[str]) -> dict[str, Any]:
+    params = {
+        "taxon_id": taxon_id,
+        "quality_grade": quality_grade,
+        "photos": "true",
+        "photo_license": ",".join(sorted(ALLOWED_LICENSES)),
+    }
+    if phenology:
+        params.update(
+            {
+                "term_id": 12,
+                "term_value_id": ",".join(str(PHENOLOGY_VALUES[value]) for value in phenology),
+            }
+        )
+    return params
+
+
+def observation_total(taxon_id: int, quality_grade: str, phenology: list[str]) -> int:
+    params = observation_params(taxon_id, quality_grade, phenology)
+    params["per_page"] = 1
     payload = request_json(
         f"{INAT_API}/observations",
-        {
-            "taxon_id": taxon_id,
-            "quality_grade": quality_grade,
-            "photos": "true",
-            "photo_license": ",".join(sorted(ALLOWED_LICENSES)),
-            "per_page": 1,
-        },
+        params,
     )
     return int(payload.get("total_results") or 0)
 
@@ -369,18 +390,18 @@ def collect_taxon(
     for quality_grade in args.quality_grades:
         page = 1
         while counts[count_key] < target:
-            payload = request_json(
-                f"{INAT_API}/observations",
+            params = observation_params(taxon_id, quality_grade, args.phenology)
+            params.update(
                 {
-                    "taxon_id": taxon_id,
-                    "quality_grade": quality_grade,
-                    "photos": "true",
-                    "photo_license": ",".join(sorted(ALLOWED_LICENSES)),
                     "per_page": PER_PAGE,
                     "page": page,
                     "order_by": "observed_on",
                     "order": "desc",
-                },
+                }
+            )
+            payload = request_json(
+                f"{INAT_API}/observations",
+                params,
             )
             observations = payload.get("results", [])
             if not observations:
@@ -489,14 +510,17 @@ def write_taxa_report(rows: list[dict[str, Any]]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--per-class", type=int, default=1000)
+    parser.add_argument("--add-per-class", type=int, help="add this many new images per class")
     parser.add_argument("--labels", nargs="*", help="optional subset of target labels")
     parser.add_argument("--quality-grades", nargs="+", default=DEFAULT_QUALITY_GRADES)
+    parser.add_argument("--phenology", nargs="+", choices=sorted(PHENOLOGY_VALUES), default=[])
     parser.add_argument("--min-blur-score", type=float, default=MIN_BLUR_SCORE)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--record-rejections", action="store_true")
     args = parser.parse_args()
+    if args.add_per_class is not None and args.add_per_class <= 0:
+        parser.error("--add-per-class must be greater than zero")
 
-    ids, hashes, counts = read_existing()
     labels = set(args.labels or [])
     specs = selected_specs(labels if labels else None)
     if labels and not specs:
@@ -506,7 +530,10 @@ def main() -> None:
     resolved = []
     for spec in specs:
         taxon = resolve_taxon(spec)
-        quality_totals = {grade: observation_total(int(taxon["id"]), grade) for grade in args.quality_grades}
+        quality_totals = {
+            grade: observation_total(int(taxon["id"]), grade, args.phenology)
+            for grade in args.quality_grades
+        }
         taxa_rows.append(
             {
                 "label": spec.label,
@@ -527,9 +554,13 @@ def main() -> None:
         print(f"wrote {TAXA_REPORT}")
         return
 
+    ids, hashes, counts = read_existing()
     for spec, taxon, quality_totals in resolved:
         count_key = taxon_count_key(spec.label, spec.name)
-        target = taxon_target(spec, args.per_class)
+        if args.add_per_class is not None:
+            target = counts[count_key] + taxon_target(spec, args.add_per_class)
+        else:
+            target = taxon_target(spec, args.per_class)
         if counts[count_key] >= target:
             print(f"{spec.label}/{spec.name}: already has {counts[count_key]} iNaturalist images (target={target})")
             continue
