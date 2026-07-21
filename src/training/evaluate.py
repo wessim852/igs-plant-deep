@@ -17,7 +17,14 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import torch
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score, recall_score
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    multilabel_confusion_matrix,
+    recall_score,
+)
 from torch import nn
 from torch.utils.data import DataLoader
 from torchvision.models import efficientnet_b3
@@ -145,6 +152,49 @@ def save_confusion_matrix(output_dir: Path, split: str, matrix, labels: list[str
     plt.tight_layout()
     plt.savefig(split_path(output_dir, split, "confusion_matrix.png"), dpi=150)
     plt.close()
+
+
+def save_multilabel_confusion_matrices(
+    output_dir: Path,
+    targets: list[int],
+    predictions: list[int],
+    class_ids: list[int],
+    labels: list[str],
+) -> None:
+    matrices = multilabel_confusion_matrix(targets, predictions, labels=class_ids).astype(np.int64, copy=False)
+    records = []
+    columns = 4
+    rows = (len(labels) + columns - 1) // columns
+    figure, axes = plt.subplots(rows, columns, figsize=(columns * 3.5, rows * 2.8), squeeze=False)
+
+    try:
+        for axis, label, matrix in zip(axes.flat, labels, matrices):
+            tn, fp, fn, tp = matrix.ravel()
+            records.append({"class": label, "tn": tn, "fp": fp, "fn": fn, "tp": tp})
+            sns.heatmap(
+                matrix,
+                annot=True,
+                fmt="d",
+                cmap="Blues",
+                cbar=False,
+                square=True,
+                xticklabels=["Pred -", "Pred +"],
+                yticklabels=["True -", "True +"],
+                ax=axis,
+            )
+            axis.set_title(label)
+            axis.tick_params(axis="x", rotation=0)
+            axis.tick_params(axis="y", rotation=0)
+
+        for axis in axes.flat[len(labels) :]:
+            axis.set_visible(False)
+
+        pd.DataFrame(records).to_csv(output_dir / "multilabel_confusion_matrices.csv", index=False)
+        figure.suptitle("Test one-vs-rest confusion matrices")
+        figure.tight_layout(rect=(0, 0, 1, 0.99))
+        figure.savefig(output_dir / "multilabel_confusion_matrices.png", dpi=150)
+    finally:
+        plt.close(figure)
 
 
 def save_classification_report(output_dir: Path, split: str, report: dict, labels: list[str]) -> None:
@@ -558,6 +608,13 @@ def main() -> None:
         if split == "test":
             test_rows, test_targets, test_predictions = rows, targets, predictions
             save_confusion_matrix(args.output_dir, split, matrix, labels)
+            save_multilabel_confusion_matrices(
+                args.output_dir,
+                targets,
+                predictions,
+                list(range(len(labels))),
+                labels,
+            )
 
     temperature = fit_temperature(split_outputs["val"]["logits"], split_outputs["val"]["targets"], device)
     val_raw_probs = softmax_np(split_outputs["val"]["logits"])
