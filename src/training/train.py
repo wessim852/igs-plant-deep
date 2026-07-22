@@ -201,7 +201,6 @@ def run_epoch(
     optimizer,
     device,
     desc: str,
-    tail_class_ids: list[int],
     max_batches: int | None = None,
     freeze_backbone: bool = False,
 ):
@@ -243,7 +242,6 @@ def run_epoch(
         "top3_accuracy": top3 / max(1, seen),
         "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
         "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
-        "tail_macro_recall": recall_score(targets, predictions, labels=tail_class_ids, average="macro", zero_division=0) if targets else 0.0,
     }
 
 
@@ -252,8 +250,7 @@ def log_epoch(stage: str, epoch: int, train_metrics: dict[str, float], val_metri
         f"{stage} epoch {epoch:02d} | "
         f"train_loss={train_metrics['loss']:.4f} train_acc={train_metrics['accuracy']:.4f} train_top3={train_metrics['top3_accuracy']:.4f} train_macro_f1={train_metrics['macro_f1']:.4f} | "
         f"val_loss={val_metrics['loss']:.4f} val_acc={val_metrics['accuracy']:.4f} val_top3={val_metrics['top3_accuracy']:.4f} "
-        f"val_macro_f1={val_metrics['macro_f1']:.4f} val_macro_recall={val_metrics['macro_recall']:.4f} "
-        f"val_tail_recall={val_metrics['tail_macro_recall']:.4f}"
+        f"val_macro_f1={val_metrics['macro_f1']:.4f} val_macro_recall={val_metrics['macro_recall']:.4f}"
     )
 
 
@@ -294,7 +291,6 @@ def train_stage(
     device,
     args,
     class_to_idx,
-    tail_class_ids,
     best_f1,
     early_stopping_patience: int | None = None,
 ):
@@ -308,11 +304,10 @@ def train_stage(
             optimizer,
             device,
             f"{stage} epoch {epoch} train",
-            tail_class_ids,
             args.max_batches,
             freeze_backbone=stage == "stage1",
         )
-        val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", tail_class_ids, args.max_batches)
+        val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", args.max_batches)
         if scheduler:
             scheduler.step()
         log_epoch(stage, epoch, train_metrics, val_metrics)
@@ -424,7 +419,6 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
         (axes[1, 0], "top3_accuracy", "Top-3 accuracy"),
         (axes[1, 1], "macro_f1", "Macro F1"),
         (axes[2, 0], "macro_recall", "Macro recall"),
-        (axes[2, 1], "tail_macro_recall", "Tail macro recall"),
     ]:
         axis.plot(xs, [row["train"][key] for row in metrics], label="train")
         axis.plot(xs, [row["val"][key] for row in metrics], label="val")
@@ -432,6 +426,7 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
         axis.set_xlabel("epoch")
         axis.grid(alpha=0.25)
         axis.legend()
+    axes[2, 1].axis("off")
     fig.tight_layout()
     fig.savefig(output_dir / "metrics_curves.png", dpi=150)
     plt.close(fig)
@@ -559,10 +554,7 @@ def main() -> None:
         [counts_by_label[label] for label, _index in sorted(class_to_idx.items(), key=lambda item: item[1])],
         dtype=torch.float32,
     )
-    tail_labels = sorted(label for label, count in counts_by_label.items() if count < 600)
-    tail_class_ids = [class_to_idx[label] for label in tail_labels]
     print(f"loss/augmentation: {args.loss}/{args.augmentation}")
-    print(f"tail classes (<600 train images): {tail_labels}")
 
     model = make_model(len(class_to_idx)).to(device)
     criterion = make_criterion(args.loss, class_counts, args.label_smoothing, args.class_balance_beta, device)
@@ -587,7 +579,7 @@ def main() -> None:
 
     set_backbone_trainable(model, False)
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr_head, weight_decay=args.weight_decay)
-    best_f1, stage_metrics = train_stage("stage1", args.epochs_stage1, model, train_loader, val_loader, criterion, optimizer, None, device, args, class_to_idx, tail_class_ids, best_f1)
+    best_f1, stage_metrics = train_stage("stage1", args.epochs_stage1, model, train_loader, val_loader, criterion, optimizer, None, device, args, class_to_idx, best_f1)
     all_metrics.extend(stage_metrics)
 
     set_backbone_trainable(model, True)
@@ -605,7 +597,6 @@ def main() -> None:
         device,
         args,
         class_to_idx,
-        tail_class_ids,
         best_f1,
         args.early_stopping_patience,
     )

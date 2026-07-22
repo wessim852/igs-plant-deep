@@ -135,6 +135,14 @@ def is_allowed_license(value: str | None) -> bool:
     return bool(normalized and normalized in ALLOWED_LICENSES)
 
 
+def allowed_photos(observation: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        photo
+        for photo in observation.get("photos") or []
+        if is_allowed_license(photo.get("license_code"))
+    ][:MAX_PHOTOS_PER_OBSERVATION]
+
+
 def request_json(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     for attempt in range(1, 9):
         try:
@@ -412,7 +420,7 @@ def collect_taxon(
                 observation_taxon = observation.get("taxon") or {}
                 if not taxon_matches_observation(observation_taxon, taxon_id, spec):
                     continue
-                for photo in (observation.get("photos") or [])[:MAX_PHOTOS_PER_OBSERVATION]:
+                for photo in allowed_photos(observation):
                     if counts[count_key] >= target:
                         break
                     observation_id = observation.get("id")
