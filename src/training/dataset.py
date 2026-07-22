@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import random
 import sys
 import warnings
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
 import pandas as pd
 import torch
 from PIL import Image, UnidentifiedImageError
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from preprocessing import get_transforms
 
@@ -73,6 +76,65 @@ class PlantDataset(Dataset):
             image = self.transform(image=image)["image"]
         target = torch.tensor(self.class_to_idx[row["train_label"]], dtype=torch.long)
         return image, target
+
+
+class BalancedClassBatchSampler(Sampler[list[int]]):
+    def __init__(
+        self,
+        targets: list[int],
+        classes_per_batch: int,
+        samples_per_class: int,
+        batches_per_epoch: int,
+        seed: int,
+    ):
+        if classes_per_batch < 2:
+            raise ValueError("SupCon requires at least two classes per batch")
+        if samples_per_class < 2:
+            raise ValueError("SupCon requires at least two samples per class")
+        if batches_per_epoch <= 0:
+            raise ValueError("batches_per_epoch must be positive")
+
+        indices_by_class = defaultdict(list)
+        for index, target in enumerate(targets):
+            indices_by_class[target].append(index)
+        if classes_per_batch > len(indices_by_class):
+            raise ValueError(
+                f"classes_per_batch={classes_per_batch} exceeds the {len(indices_by_class)} available classes"
+            )
+        undersized_classes = [
+            target for target, indices in indices_by_class.items() if len(indices) < samples_per_class
+        ]
+        if undersized_classes:
+            raise ValueError(
+                f"classes {undersized_classes} have fewer than {samples_per_class} distinct samples"
+            )
+
+        self.indices_by_class = dict(indices_by_class)
+        self.classes_per_batch = classes_per_batch
+        self.samples_per_class = samples_per_class
+        self.batches_per_epoch = batches_per_epoch
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return self.batches_per_epoch
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        self.epoch += 1
+        classes = list(self.indices_by_class)
+        class_usage = Counter({target: 0 for target in classes})
+
+        for _ in range(self.batches_per_epoch):
+            rng.shuffle(classes)
+            selected_classes = sorted(classes, key=class_usage.__getitem__)[: self.classes_per_batch]
+            batch = []
+            for target in selected_classes:
+                class_usage[target] += 1
+                batch.extend(rng.sample(self.indices_by_class[target], self.samples_per_class))
+            rng.shuffle(batch)
+            yield batch
+
 
 def is_valid_image(path: Path) -> bool:
     try:
@@ -137,3 +199,28 @@ def build_dataloaders(
     train_loader = DataLoader(train_ds, shuffle=True, generator=generator, **common)
     val_loader = DataLoader(val_ds, shuffle=False, **common)
     return train_loader, val_loader, CLASS_TO_IDX
+
+
+def build_supcon_loader(
+    dataset: PlantDataset,
+    classes_per_batch: int,
+    samples_per_class: int,
+    num_workers: int,
+    seed: int,
+) -> DataLoader:
+    targets = [dataset.class_to_idx[row["train_label"]] for row in dataset.rows]
+    batch_size = classes_per_batch * samples_per_class
+    sampler = BalancedClassBatchSampler(
+        targets,
+        classes_per_batch,
+        samples_per_class,
+        math.ceil(len(dataset) / batch_size),
+        seed,
+    )
+    return DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        generator=torch.Generator().manual_seed(seed),
+    )

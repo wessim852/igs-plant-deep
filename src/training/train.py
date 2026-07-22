@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import random
 from collections import Counter
@@ -22,10 +23,11 @@ from torch.nn import functional as F
 from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
 from tqdm.auto import tqdm
 
-from dataset import build_dataloaders, isolated_output_dir
+from dataset import build_dataloaders, build_supcon_loader, isolated_output_dir
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MIN_SUPCON_TEMPERATURE = 1e-6
 STALE_EVALUATION_ARTIFACTS = [
     "evaluation_report.json",
     "temperature_calibration.json",
@@ -63,6 +65,8 @@ STALE_EVALUATION_ARTIFACTS = [
     "train_confusion_matrix.png",
     "val_confusion_matrix.csv",
     "val_confusion_matrix.png",
+    "supcon_metrics.json",
+    "supcon_loss.png",
     "checkpoints/temperature_calibration.json",
     "checkpoints/acceptance_thresholds.json",
 ]
@@ -94,6 +98,51 @@ def make_model(num_classes: int):
     model = efficientnet_b3(weights=EfficientNet_B3_Weights.IMAGENET1K_V1)
     model.classifier[-1] = nn.Linear(model.classifier[-1].in_features, num_classes)
     return model
+
+
+class ProjectionHead(nn.Module):
+    def __init__(self, input_dim: int, output_dim: int):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(input_dim, input_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(input_dim, output_dim),
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.layers(features), dim=1)
+
+
+class SupConLoss(nn.Module):
+    def __init__(self, temperature: float = 0.07):
+        super().__init__()
+        if not math.isfinite(temperature) or temperature < MIN_SUPCON_TEMPERATURE:
+            raise ValueError(f"SupCon temperature must be finite and at least {MIN_SUPCON_TEMPERATURE}")
+        self.temperature = temperature
+
+    def forward(self, features: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if features.ndim != 2 or targets.ndim != 1 or features.size(0) != targets.size(0):
+            raise ValueError("SupCon expects features [batch, dim] and targets [batch]")
+
+        features = F.normalize(features, dim=1)
+        logits = features @ features.T / self.temperature
+        not_self = ~torch.eye(features.size(0), dtype=torch.bool, device=features.device)
+        positive_mask = targets[:, None].eq(targets[None, :]) & not_self
+        positive_counts = positive_mask.sum(dim=1)
+        if torch.any(positive_counts == 0):
+            raise ValueError("every SupCon sample must have a same-class positive in its batch")
+
+        log_denominator = torch.logsumexp(logits.masked_fill(~not_self, -torch.inf), dim=1)
+        log_probabilities = logits - log_denominator[:, None]
+        loss = -((log_probabilities * positive_mask).sum(dim=1) / positive_counts).mean()
+        if not torch.isfinite(loss):
+            raise FloatingPointError("SupCon loss became non-finite")
+        return loss
+
+
+def extract_features(model: nn.Module, images: torch.Tensor) -> torch.Tensor:
+    features = model.features(images)
+    return torch.flatten(model.avgpool(features), 1)
 
 
 class BalancedSoftmaxLoss(nn.Module):
@@ -134,6 +183,12 @@ def set_backbone_trainable(model, trainable: bool) -> None:
         parameter.requires_grad = trainable
 
 
+def set_model_mode(model, training: bool, freeze_backbone: bool = False) -> None:
+    model.train(training)
+    if training and freeze_backbone:
+        model.features.eval()
+
+
 def topk_correct(logits, labels, k: int) -> int:
     k = min(k, logits.size(1))
     return logits.topk(k, dim=1).indices.eq(labels[:, None]).any(dim=1).sum().item()
@@ -148,9 +203,10 @@ def run_epoch(
     desc: str,
     tail_class_ids: list[int],
     max_batches: int | None = None,
+    freeze_backbone: bool = False,
 ):
     training = optimizer is not None
-    model.train(training)
+    set_model_mode(model, training, freeze_backbone)
     total = min(len(loader), max_batches) if max_batches else len(loader)
     running_loss = 0.0
     correct = 0
@@ -245,7 +301,17 @@ def train_stage(
     metrics = []
     epochs_without_improvement = 0
     for epoch in range(1, epochs + 1):
-        train_metrics = run_epoch(model, train_loader, criterion, optimizer, device, f"{stage} epoch {epoch} train", tail_class_ids, args.max_batches)
+        train_metrics = run_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            f"{stage} epoch {epoch} train",
+            tail_class_ids,
+            args.max_batches,
+            freeze_backbone=stage == "stage1",
+        )
         val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", tail_class_ids, args.max_batches)
         if scheduler:
             scheduler.step()
@@ -264,6 +330,44 @@ def train_stage(
                 )
                 break
     return best_f1, metrics
+
+
+def train_supcon(model, loader, device, args) -> list[dict[str, float | int]]:
+    projection = ProjectionHead(model.classifier[-1].in_features, args.supcon_projection_dim).to(device)
+    criterion = SupConLoss(args.supcon_temperature)
+    parameters = [*model.features.parameters(), *projection.parameters()]
+    optimizer = torch.optim.AdamW(parameters, lr=args.lr_supcon, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs_supcon))
+    metrics = []
+    set_backbone_trainable(model, True)
+
+    for epoch in range(1, args.epochs_supcon + 1):
+        model.train()
+        projection.train()
+        total = min(len(loader), args.max_batches) if args.max_batches else len(loader)
+        running_loss = 0.0
+        seen = 0
+        for batch_index, (images, targets) in enumerate(
+            tqdm(loader, total=total, desc=f"supcon epoch {epoch} train", leave=False)
+        ):
+            if args.max_batches is not None and batch_index >= args.max_batches:
+                break
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            embeddings = projection(extract_features(model, images))
+            loss = criterion(embeddings, targets)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * targets.size(0)
+            seen += targets.size(0)
+
+        scheduler.step()
+        mean_loss = running_loss / max(1, seen)
+        metrics.append({"epoch": epoch, "loss": mean_loss})
+        print(f"supcon epoch {epoch:02d} | train_loss={mean_loss:.4f}")
+
+    return metrics
 
 
 def plot_distribution(labels: list[str], values: list[float], title: str, ylabel: str, path: Path) -> None:
@@ -333,6 +437,17 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
     plt.close(fig)
 
 
+def save_supcon_metrics(metrics: list[dict[str, float | int]], output_dir: Path) -> None:
+    (output_dir / "supcon_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    plot_distribution(
+        [str(row["epoch"]) for row in metrics],
+        [float(row["loss"]) for row in metrics],
+        "SupCon pretraining loss",
+        "loss",
+        output_dir / "supcon_loss.png",
+    )
+
+
 @torch.inference_mode()
 def save_final_classification_report(
     model,
@@ -370,12 +485,18 @@ def main() -> None:
     parser.add_argument("--splits-dir", type=Path, default=ROOT / "splits")
     parser.add_argument("--epochs-stage1", type=int, default=5)
     parser.add_argument("--epochs-stage2", type=int, default=15)
+    parser.add_argument("--epochs-supcon", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--device", default="")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs" / "efficientnet_b3_40class_v2")
     parser.add_argument("--lr-head", type=float, default=1e-3)
     parser.add_argument("--lr-finetune", type=float, default=1e-4)
+    parser.add_argument("--lr-supcon", type=float, default=1e-4)
+    parser.add_argument("--supcon-temperature", type=float, default=0.07)
+    parser.add_argument("--supcon-projection-dim", type=int, default=128)
+    parser.add_argument("--supcon-classes-per-batch", type=int, default=2)
+    parser.add_argument("--supcon-samples-per-class", type=int, default=2)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--loss", choices=["ce", "balanced-softmax", "class-balanced"], default="ce")
     parser.add_argument("--augmentation", choices=["baseline", "trivial", "randaugment", "random-erasing"], default="baseline")
@@ -388,6 +509,22 @@ def main() -> None:
     args = parser.parse_args()
     if args.early_stopping_patience <= 0:
         parser.error("--early-stopping-patience must be positive")
+    if args.epochs_supcon < 0:
+        parser.error("--epochs-supcon must be non-negative")
+    if args.epochs_supcon and (
+        not math.isfinite(args.lr_supcon)
+        or args.lr_supcon <= 0
+        or not math.isfinite(args.supcon_temperature)
+        or args.supcon_temperature < MIN_SUPCON_TEMPERATURE
+        or args.supcon_projection_dim <= 0
+        or args.supcon_classes_per_batch < 2
+        or args.supcon_samples_per_class < 2
+    ):
+        parser.error(
+            "enabled SupCon requires a finite positive lr, a finite temperature of at least "
+            f"{MIN_SUPCON_TEMPERATURE}, a positive projection dimension, and at least two classes "
+            "and samples per class"
+        )
     if args.max_batches is not None and args.max_batches <= 0:
         parser.error("--max-batches must be positive")
 
@@ -432,6 +569,21 @@ def main() -> None:
     print(f"label_smoothing/weight_decay: {args.label_smoothing}/{args.weight_decay}")
     best_f1 = -1.0
     all_metrics = []
+
+    if args.epochs_supcon:
+        supcon_loader = build_supcon_loader(
+            train_loader.dataset,
+            args.supcon_classes_per_batch,
+            args.supcon_samples_per_class,
+            args.num_workers,
+            args.seed,
+        )
+        print(
+            f"supcon: epochs={args.epochs_supcon} batches={len(supcon_loader)} "
+            f"batch={args.supcon_classes_per_batch}x{args.supcon_samples_per_class} "
+            f"temperature={args.supcon_temperature}"
+        )
+        save_supcon_metrics(train_supcon(model, supcon_loader, device, args), args.output_dir)
 
     set_backbone_trainable(model, False)
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr_head, weight_decay=args.weight_decay)
