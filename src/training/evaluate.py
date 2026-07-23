@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import nullcontext
 from pathlib import Path, PosixPath
 
@@ -22,6 +22,7 @@ from sklearn.metrics import (
     classification_report,
     confusion_matrix,
     f1_score,
+    fbeta_score,
     multilabel_confusion_matrix,
     recall_score,
 )
@@ -452,7 +453,6 @@ def bootstrap_metric_intervals(
     targets: list[int],
     predictions: list[int],
     class_ids: list[int],
-    tail_class_ids: list[int],
     samples: int,
     seed: int,
 ) -> dict:
@@ -473,10 +473,10 @@ def bootstrap_metric_intervals(
         sampled_pred = y_pred[indexes]
         values["accuracy"].append(accuracy_score(sampled_true, sampled_pred))
         values["macro_f1"].append(f1_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
-        values["macro_recall"].append(recall_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
-        values["tail_macro_recall"].append(
-            recall_score(sampled_true, sampled_pred, labels=tail_class_ids, average="macro", zero_division=0)
+        values["macro_f2"].append(
+            fbeta_score(sampled_true, sampled_pred, labels=class_ids, beta=2, average="macro", zero_division=0)
         )
+        values["macro_recall"].append(recall_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
     return {
         name: {"lower": float(np.quantile(metric_values, 0.025)), "upper": float(np.quantile(metric_values, 0.975))}
         for name, metric_values in values.items()
@@ -500,7 +500,7 @@ def phenology_table(rows: list[dict], targets: list[int], predictions: list[int]
     return table
 
 
-def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_to_idx: dict[str, int], tail_class_ids: list[int], device: torch.device, args):
+def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_to_idx: dict[str, int], device: torch.device, args):
     dataset = PlantDataset(csv_path, get_transforms("test"), class_to_idx=class_to_idx)
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False, pin_memory=torch.cuda.is_available())
     targets, predictions, top3, logits = predict(model, loader, device, split, args.max_batches)
@@ -510,8 +510,8 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
         "accuracy": accuracy_score(targets, predictions),
         "top3_accuracy": top3_accuracy(targets, top3),
         "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
+        "macro_f2": fbeta_score(targets, predictions, labels=class_ids, beta=2, average="macro", zero_division=0),
         "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
-        "tail_macro_recall": recall_score(targets, predictions, labels=tail_class_ids, average="macro", zero_division=0),
         "weighted_f1": f1_score(targets, predictions, average="weighted", zero_division=0),
     }
     bootstrap = bootstrap_metric_intervals(
@@ -519,7 +519,6 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
         targets,
         predictions,
         class_ids,
-        tail_class_ids,
         args.bootstrap_samples if split != "train" else 0,
         args.seed,
     )
@@ -530,8 +529,8 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
     print(f"{split} accuracy: {metrics['accuracy']:.4f}")
     print(f"{split} top3_accuracy: {metrics['top3_accuracy']:.4f}")
     print(f"{split} macro_f1: {metrics['macro_f1']:.4f}")
+    print(f"{split} macro_f2: {metrics['macro_f2']:.4f}")
     print(f"{split} macro_recall: {metrics['macro_recall']:.4f}")
-    print(f"{split} tail_macro_recall: {metrics['tail_macro_recall']:.4f}")
     print(f"{split} weighted_f1: {metrics['weighted_f1']:.4f}")
     print(text_report)
 
@@ -578,10 +577,6 @@ def main() -> None:
         (args.checkpoint.parent / "acceptance_thresholds.json").unlink(missing_ok=True)
     idx_to_class = {index: label for label, index in class_to_idx.items()}
     labels = [idx_to_class[index] for index in range(len(idx_to_class))]
-    train_counts = Counter(pd.read_csv(args.splits_dir / "train.csv", usecols=["train_label"])["train_label"])
-    tail_labels = sorted(label for label, count in train_counts.items() if count < 600)
-    tail_class_ids = [class_to_idx[label] for label in tail_labels]
-    print(f"tail classes (<600 train images): {tail_labels}")
 
     results = {}
     split_outputs = {}
@@ -593,7 +588,6 @@ def main() -> None:
             args.splits_dir / f"{split}.csv",
             labels,
             class_to_idx,
-            tail_class_ids,
             device,
             args,
         )

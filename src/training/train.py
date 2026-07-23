@@ -17,7 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from sklearn.metrics import classification_report, f1_score, recall_score
+from sklearn.metrics import classification_report, f1_score, fbeta_score, recall_score
 from torch import nn
 from torch.nn import functional as F
 from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
@@ -157,6 +157,36 @@ class BalancedSoftmaxLoss(nn.Module):
         return F.cross_entropy(logits + self.log_class_counts, targets, label_smoothing=self.label_smoothing)
 
 
+class CrossEntropySoftFbetaLoss(nn.Module):
+    def __init__(self, beta: float = 2.0, weight: float = 0.25, label_smoothing: float = 0.0):
+        super().__init__()
+        if not math.isfinite(beta) or beta <= 1:
+            raise ValueError("F-beta beta must be finite and greater than 1")
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError("F-beta weight must be finite and positive")
+        self.beta_squared = beta**2
+        self.weight = weight
+        self.cross_entropy = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probabilities = logits.softmax(dim=1)
+        expected = F.one_hot(targets, num_classes=logits.size(1)).to(probabilities.dtype)
+        support = expected.sum(dim=0)
+        present = support > 0
+        true_positive = (probabilities * expected).sum(dim=0)
+        false_positive = (probabilities * (1 - expected)).sum(dim=0)
+        false_negative = ((1 - probabilities) * expected).sum(dim=0)
+        denominator = (
+            (1 + self.beta_squared) * true_positive
+            + self.beta_squared * false_negative
+            + false_positive
+        )
+        soft_fbeta = (1 + self.beta_squared) * true_positive / denominator.clamp_min(
+            torch.finfo(probabilities.dtype).eps
+        )
+        return self.cross_entropy(logits, targets) + self.weight * (1 - soft_fbeta[present].mean())
+
+
 def class_balanced_weights(class_counts: torch.Tensor, beta: float) -> torch.Tensor:
     if not 0 <= beta < 1:
         raise ValueError("class balance beta must be in [0, 1)")
@@ -167,13 +197,22 @@ def class_balanced_weights(class_counts: torch.Tensor, beta: float) -> torch.Ten
     return weights / weights.mean()
 
 
-def make_criterion(name: str, class_counts: torch.Tensor, label_smoothing: float, beta: float, device: torch.device):
+def make_criterion(
+    name: str,
+    class_counts: torch.Tensor,
+    label_smoothing: float,
+    class_balance_beta: float,
+    fbeta_weight: float,
+    device: torch.device,
+):
     if name == "ce":
         return nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    if name == "ce-f2":
+        return CrossEntropySoftFbetaLoss(weight=fbeta_weight, label_smoothing=label_smoothing)
     if name == "balanced-softmax":
         return BalancedSoftmaxLoss(class_counts, label_smoothing).to(device)
     if name == "class-balanced":
-        weights = class_balanced_weights(class_counts, beta).to(device)
+        weights = class_balanced_weights(class_counts, class_balance_beta).to(device)
         return nn.CrossEntropyLoss(weight=weights, label_smoothing=label_smoothing)
     raise ValueError(f"unknown loss: {name}")
 
@@ -241,6 +280,7 @@ def run_epoch(
         "accuracy": correct / max(1, seen),
         "top3_accuracy": top3 / max(1, seen),
         "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
+        "macro_f2": fbeta_score(targets, predictions, labels=class_ids, beta=2, average="macro", zero_division=0) if targets else 0.0,
         "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0) if targets else 0.0,
     }
 
@@ -248,27 +288,32 @@ def run_epoch(
 def log_epoch(stage: str, epoch: int, train_metrics: dict[str, float], val_metrics: dict[str, float]) -> None:
     print(
         f"{stage} epoch {epoch:02d} | "
-        f"train_loss={train_metrics['loss']:.4f} train_acc={train_metrics['accuracy']:.4f} train_top3={train_metrics['top3_accuracy']:.4f} train_macro_f1={train_metrics['macro_f1']:.4f} | "
+        f"train_loss={train_metrics['loss']:.4f} train_acc={train_metrics['accuracy']:.4f} train_top3={train_metrics['top3_accuracy']:.4f} "
+        f"train_macro_f1={train_metrics['macro_f1']:.4f} train_macro_f2={train_metrics['macro_f2']:.4f} | "
         f"val_loss={val_metrics['loss']:.4f} val_acc={val_metrics['accuracy']:.4f} val_top3={val_metrics['top3_accuracy']:.4f} "
-        f"val_macro_f1={val_metrics['macro_f1']:.4f} val_macro_recall={val_metrics['macro_recall']:.4f}"
+        f"val_macro_f1={val_metrics['macro_f1']:.4f} val_macro_f2={val_metrics['macro_f2']:.4f} "
+        f"val_macro_recall={val_metrics['macro_recall']:.4f}"
     )
 
 
-def save_checkpoint(path: Path, model, class_to_idx, val_macro_f1: float, args) -> None:
+def save_checkpoint(path: Path, model, class_to_idx, val_metrics: dict[str, float], selection_metric: str, args) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     saved_args = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     torch.save(
         {
             "model": model.state_dict(),
             "class_to_idx": class_to_idx,
-            "val_macro_f1": val_macro_f1,
+            "val_macro_f1": val_metrics["macro_f1"],
+            "val_macro_f2": val_metrics["macro_f2"],
+            "selection_metric": selection_metric,
+            "selection_score": val_metrics[selection_metric],
             "args": saved_args,
         },
         path,
     )
 
 
-def load_model_state(path: Path, model, device) -> None:
+def load_model_state(path: Path, model, device) -> dict:
     safe_globals = getattr(torch.serialization, "safe_globals", None)
     context = safe_globals([PosixPath]) if safe_globals is not None else nullcontext()
     with context:
@@ -277,6 +322,7 @@ def load_model_state(path: Path, model, device) -> None:
         except TypeError as error:
             raise RuntimeError("This PyTorch build does not support safe weights-only checkpoint loading") from error
     model.load_state_dict(checkpoint["model"])
+    return checkpoint
 
 
 def train_stage(
@@ -291,11 +337,12 @@ def train_stage(
     device,
     args,
     class_to_idx,
-    best_f1,
+    best_score,
     early_stopping_patience: int | None = None,
 ):
     metrics = []
     epochs_without_improvement = 0
+    selection_metric = "macro_f2" if args.loss == "ce-f2" else "macro_f1"
     for epoch in range(1, epochs + 1):
         train_metrics = run_epoch(
             model,
@@ -312,19 +359,26 @@ def train_stage(
             scheduler.step()
         log_epoch(stage, epoch, train_metrics, val_metrics)
         metrics.append({"stage": stage, "epoch": epoch, "train": train_metrics, "val": val_metrics})
-        if val_metrics["macro_f1"] > best_f1:
-            best_f1 = val_metrics["macro_f1"]
+        if val_metrics[selection_metric] > best_score:
+            best_score = val_metrics[selection_metric]
             epochs_without_improvement = 0
-            save_checkpoint(args.output_dir / "checkpoints" / "best_model.pt", model, class_to_idx, best_f1, args)
+            save_checkpoint(
+                args.output_dir / "checkpoints" / "best_model.pt",
+                model,
+                class_to_idx,
+                val_metrics,
+                selection_metric,
+                args,
+            )
         elif early_stopping_patience is not None:
             epochs_without_improvement += 1
             if epochs_without_improvement >= early_stopping_patience:
                 print(
                     f"early stopping {stage} after epoch {epoch}: "
-                    f"validation macro F1 did not improve for {early_stopping_patience} epochs"
+                    f"validation {selection_metric} did not improve for {early_stopping_patience} epochs"
                 )
                 break
-    return best_f1, metrics
+    return best_score, metrics
 
 
 def train_supcon(model, loader, device, args) -> list[dict[str, float | int]]:
@@ -419,6 +473,7 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
         (axes[1, 0], "top3_accuracy", "Top-3 accuracy"),
         (axes[1, 1], "macro_f1", "Macro F1"),
         (axes[2, 0], "macro_recall", "Macro recall"),
+        (axes[2, 1], "macro_f2", "Macro F2"),
     ]:
         axis.plot(xs, [row["train"][key] for row in metrics], label="train")
         axis.plot(xs, [row["val"][key] for row in metrics], label="val")
@@ -426,7 +481,6 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
         axis.set_xlabel("epoch")
         axis.grid(alpha=0.25)
         axis.legend()
-    axes[2, 1].axis("off")
     fig.tight_layout()
     fig.savefig(output_dir / "metrics_curves.png", dpi=150)
     plt.close(fig)
@@ -493,9 +547,10 @@ def main() -> None:
     parser.add_argument("--supcon-classes-per-batch", type=int, default=2)
     parser.add_argument("--supcon-samples-per-class", type=int, default=2)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
-    parser.add_argument("--loss", choices=["ce", "balanced-softmax", "class-balanced"], default="ce")
+    parser.add_argument("--loss", choices=["ce", "ce-f2", "balanced-softmax", "class-balanced"], default="ce")
     parser.add_argument("--augmentation", choices=["baseline", "trivial", "randaugment", "random-erasing"], default="baseline")
     parser.add_argument("--class-balance-beta", type=float, default=0.999)
+    parser.add_argument("--fbeta-weight", type=float, default=0.25)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--early-stopping-patience", type=int, default=4)
     parser.add_argument("--olive-train-cap", type=int, default=2000)
@@ -506,6 +561,8 @@ def main() -> None:
         parser.error("--early-stopping-patience must be positive")
     if args.epochs_supcon < 0:
         parser.error("--epochs-supcon must be non-negative")
+    if args.loss == "ce-f2" and (not math.isfinite(args.fbeta_weight) or args.fbeta_weight <= 0):
+        parser.error("--fbeta-weight must be finite and positive")
     if args.epochs_supcon and (
         not math.isfinite(args.lr_supcon)
         or args.lr_supcon <= 0
@@ -557,9 +614,18 @@ def main() -> None:
     print(f"loss/augmentation: {args.loss}/{args.augmentation}")
 
     model = make_model(len(class_to_idx)).to(device)
-    criterion = make_criterion(args.loss, class_counts, args.label_smoothing, args.class_balance_beta, device)
+    criterion = make_criterion(
+        args.loss,
+        class_counts,
+        args.label_smoothing,
+        args.class_balance_beta,
+        args.fbeta_weight,
+        device,
+    )
     print(f"label_smoothing/weight_decay: {args.label_smoothing}/{args.weight_decay}")
-    best_f1 = -1.0
+    if args.loss == "ce-f2":
+        print(f"soft F2 weight: {args.fbeta_weight}; checkpoint selection: validation macro_f2")
+    best_score = -1.0
     all_metrics = []
 
     if args.epochs_supcon:
@@ -579,13 +645,26 @@ def main() -> None:
 
     set_backbone_trainable(model, False)
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr_head, weight_decay=args.weight_decay)
-    best_f1, stage_metrics = train_stage("stage1", args.epochs_stage1, model, train_loader, val_loader, criterion, optimizer, None, device, args, class_to_idx, best_f1)
+    best_score, stage_metrics = train_stage(
+        "stage1",
+        args.epochs_stage1,
+        model,
+        train_loader,
+        val_loader,
+        criterion,
+        optimizer,
+        None,
+        device,
+        args,
+        class_to_idx,
+        best_score,
+    )
     all_metrics.extend(stage_metrics)
 
     set_backbone_trainable(model, True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr_finetune, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs_stage2))
-    best_f1, stage_metrics = train_stage(
+    best_score, stage_metrics = train_stage(
         "stage2",
         args.epochs_stage2,
         model,
@@ -597,7 +676,7 @@ def main() -> None:
         device,
         args,
         class_to_idx,
-        best_f1,
+        best_score,
         args.early_stopping_patience,
     )
     all_metrics.extend(stage_metrics)
@@ -605,9 +684,14 @@ def main() -> None:
     (args.output_dir / "metrics.json").write_text(json.dumps(all_metrics, indent=2) + "\n")
     save_metric_curves(all_metrics, args.output_dir)
     checkpoint_path = args.output_dir / "checkpoints" / "best_model.pt"
-    load_model_state(checkpoint_path, model, device)
+    checkpoint = load_model_state(checkpoint_path, model, device)
     save_final_classification_report(model, val_loader, "val", class_to_idx, device, args.output_dir, args.max_batches)
-    print(f"best val macro F1: {best_f1:.4f}")
+    selection_metric = "macro_f2" if args.loss == "ce-f2" else "macro_f1"
+    print(
+        f"best checkpoint val macro_f1: {checkpoint['val_macro_f1']:.4f} "
+        f"macro_f2: {checkpoint['val_macro_f2']:.4f} "
+        f"(selected by {selection_metric})"
+    )
     print(f"checkpoint: {checkpoint_path}")
 
 
