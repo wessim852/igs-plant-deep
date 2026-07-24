@@ -22,7 +22,6 @@ from sklearn.metrics import (
     classification_report,
     confusion_matrix,
     f1_score,
-    fbeta_score,
     multilabel_confusion_matrix,
     recall_score,
 )
@@ -473,9 +472,6 @@ def bootstrap_metric_intervals(
         sampled_pred = y_pred[indexes]
         values["accuracy"].append(accuracy_score(sampled_true, sampled_pred))
         values["macro_f1"].append(f1_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
-        values["macro_f2"].append(
-            fbeta_score(sampled_true, sampled_pred, labels=class_ids, beta=2, average="macro", zero_division=0)
-        )
         values["macro_recall"].append(recall_score(sampled_true, sampled_pred, labels=class_ids, average="macro", zero_division=0))
     return {
         name: {"lower": float(np.quantile(metric_values, 0.025)), "upper": float(np.quantile(metric_values, 0.975))}
@@ -510,7 +506,6 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
         "accuracy": accuracy_score(targets, predictions),
         "top3_accuracy": top3_accuracy(targets, top3),
         "macro_f1": f1_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
-        "macro_f2": fbeta_score(targets, predictions, labels=class_ids, beta=2, average="macro", zero_division=0),
         "macro_recall": recall_score(targets, predictions, labels=class_ids, average="macro", zero_division=0),
         "weighted_f1": f1_score(targets, predictions, average="weighted", zero_division=0),
     }
@@ -529,7 +524,6 @@ def evaluate_split(model, split: str, csv_path: Path, labels: list[str], class_t
     print(f"{split} accuracy: {metrics['accuracy']:.4f}")
     print(f"{split} top3_accuracy: {metrics['top3_accuracy']:.4f}")
     print(f"{split} macro_f1: {metrics['macro_f1']:.4f}")
-    print(f"{split} macro_f2: {metrics['macro_f2']:.4f}")
     print(f"{split} macro_recall: {metrics['macro_recall']:.4f}")
     print(f"{split} weighted_f1: {metrics['weighted_f1']:.4f}")
     print(text_report)
