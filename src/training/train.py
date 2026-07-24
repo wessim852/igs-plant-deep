@@ -20,6 +20,7 @@ import torch
 from sklearn.metrics import classification_report, f1_score, recall_score
 from torch import nn
 from torch.nn import functional as F
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torchvision.models import EfficientNet_B3_Weights, efficientnet_b3
 from tqdm.auto import tqdm
 
@@ -230,6 +231,7 @@ def run_epoch(
     desc: str,
     max_batches: int | None = None,
     freeze_backbone: bool = False,
+    ema_model: AveragedModel | None = None,
 ):
     training = optimizer is not None
     set_model_mode(model, training, freeze_backbone)
@@ -253,6 +255,8 @@ def run_epoch(
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
+                if ema_model is not None:
+                    ema_model.update_parameters(model)
         batch_size = labels.size(0)
         pred = logits.argmax(dim=1)
         running_loss += loss.item() * batch_size
@@ -272,8 +276,14 @@ def run_epoch(
     }
 
 
-def log_epoch(stage: str, epoch: int, train_metrics: dict[str, float], val_metrics: dict[str, float]) -> None:
-    print(
+def log_epoch(
+    stage: str,
+    epoch: int,
+    train_metrics: dict[str, float],
+    val_metrics: dict[str, float],
+    ema_val_metrics: dict[str, float] | None = None,
+) -> None:
+    message = (
         f"{stage} epoch {epoch:02d} | "
         f"train_loss={train_metrics['loss']:.4f} train_acc={train_metrics['accuracy']:.4f} train_top3={train_metrics['top3_accuracy']:.4f} "
         f"train_macro_f1={train_metrics['macro_f1']:.4f} | "
@@ -281,22 +291,40 @@ def log_epoch(stage: str, epoch: int, train_metrics: dict[str, float], val_metri
         f"val_macro_f1={val_metrics['macro_f1']:.4f} "
         f"val_macro_recall={val_metrics['macro_recall']:.4f}"
     )
+    if ema_val_metrics is not None:
+        message += (
+            f" | ema_val_loss={ema_val_metrics['loss']:.4f} "
+            f"ema_val_acc={ema_val_metrics['accuracy']:.4f} "
+            f"ema_val_top3={ema_val_metrics['top3_accuracy']:.4f} "
+            f"ema_val_macro_f1={ema_val_metrics['macro_f1']:.4f} "
+            f"ema_delta={ema_val_metrics['macro_f1'] - val_metrics['macro_f1']:+.4f}"
+        )
+    print(message)
 
 
-def save_checkpoint(path: Path, model, class_to_idx, val_metrics: dict[str, float], args) -> None:
+def save_checkpoint(
+    path: Path,
+    model,
+    class_to_idx,
+    val_metrics: dict[str, float],
+    args,
+    model_kind: str = "raw",
+    comparison_val_metrics: dict[str, float] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     saved_args = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "class_to_idx": class_to_idx,
-            "val_macro_f1": val_metrics["macro_f1"],
-            "selection_metric": "macro_f1",
-            "selection_score": val_metrics["macro_f1"],
-            "args": saved_args,
-        },
-        path,
-    )
+    payload = {
+        "model": model.state_dict(),
+        "model_kind": model_kind,
+        "class_to_idx": class_to_idx,
+        "val_macro_f1": val_metrics["macro_f1"],
+        "selection_metric": "macro_f1",
+        "selection_score": val_metrics["macro_f1"],
+        "args": saved_args,
+    }
+    if comparison_val_metrics is not None:
+        payload["comparison_val_macro_f1"] = comparison_val_metrics["macro_f1"]
+    torch.save(payload, path)
 
 
 def load_model_state(path: Path, model, device) -> dict:
@@ -325,10 +353,12 @@ def train_stage(
     class_to_idx,
     best_score,
     early_stopping_patience: int | None = None,
+    ema_model: AveragedModel | None = None,
 ):
     metrics = []
     epochs_without_improvement = 0
     for epoch in range(1, epochs + 1):
+        ema_active = ema_model is not None and epoch >= args.ema_start_epoch
         train_metrics = run_epoch(
             model,
             train_loader,
@@ -338,28 +368,60 @@ def train_stage(
             f"{stage} epoch {epoch} train",
             args.max_batches,
             freeze_backbone=stage == "stage1",
+            ema_model=ema_model if ema_active else None,
         )
         val_metrics = run_epoch(model, val_loader, criterion, None, device, f"{stage} epoch {epoch} val", args.max_batches)
+        ema_val_metrics = (
+            run_epoch(
+                ema_model.module,
+                val_loader,
+                criterion,
+                None,
+                device,
+                f"{stage} epoch {epoch} EMA val",
+                args.max_batches,
+            )
+            if ema_active
+            else None
+        )
         if scheduler:
             scheduler.step()
-        log_epoch(stage, epoch, train_metrics, val_metrics)
-        metrics.append({"stage": stage, "epoch": epoch, "train": train_metrics, "val": val_metrics})
-        if val_metrics["macro_f1"] > best_score:
-            best_score = val_metrics["macro_f1"]
+        log_epoch(stage, epoch, train_metrics, val_metrics, ema_val_metrics)
+        row = {"stage": stage, "epoch": epoch, "train": train_metrics, "val": val_metrics}
+        if ema_val_metrics is not None:
+            row["ema_val"] = ema_val_metrics
+        metrics.append(row)
+        selection_metrics = ema_val_metrics or (val_metrics if ema_model is None else None)
+        if selection_metrics is None:
+            continue
+        if selection_metrics["macro_f1"] > best_score:
+            best_score = selection_metrics["macro_f1"]
             epochs_without_improvement = 0
+            checkpoint_model = ema_model.module if ema_val_metrics is not None else model
             save_checkpoint(
                 args.output_dir / "checkpoints" / "best_model.pt",
-                model,
+                checkpoint_model,
                 class_to_idx,
-                val_metrics,
+                selection_metrics,
                 args,
+                model_kind="ema" if ema_val_metrics is not None else "raw",
+                comparison_val_metrics=val_metrics if ema_val_metrics is not None else None,
             )
+            if ema_val_metrics is not None:
+                save_checkpoint(
+                    args.output_dir / "checkpoints" / "best_raw_model.pt",
+                    model,
+                    class_to_idx,
+                    val_metrics,
+                    args,
+                    comparison_val_metrics=ema_val_metrics,
+                )
         elif early_stopping_patience is not None:
             epochs_without_improvement += 1
             if epochs_without_improvement >= early_stopping_patience:
                 print(
                     f"early stopping {stage} after epoch {epoch}: "
-                    f"validation {selection_metric} did not improve for {early_stopping_patience} epochs"
+                    f"validation macro_f1 did not improve for {early_stopping_patience} epochs"
                 )
                 break
     return best_score, metrics
@@ -464,6 +526,10 @@ def save_metric_curves(metrics: list[dict], output_dir: Path) -> None:
         axis.set_xlabel("epoch")
         axis.grid(alpha=0.25)
         axis.legend()
+        ema_values = [row.get("ema_val", {}).get(key, np.nan) for row in metrics]
+        if np.isfinite(ema_values).any():
+            axis.plot(xs, ema_values, label="ema val")
+            axis.legend()
     axes[2, 1].axis("off")
     fig.tight_layout()
     fig.savefig(output_dir / "metrics_curves.png", dpi=150)
@@ -536,6 +602,9 @@ def main() -> None:
     parser.add_argument("--class-balance-beta", type=float, default=0.999)
     parser.add_argument("--target-classes", nargs="*", default=[])
     parser.add_argument("--target-class-weight", type=float, default=1.0)
+    parser.add_argument("--ema", action="store_true")
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--ema-start-epoch", type=int, default=1)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--early-stopping-patience", type=int, default=4)
     parser.add_argument("--olive-train-cap", type=int, default=2000)
@@ -550,6 +619,15 @@ def main() -> None:
         parser.error("--target-classes is supported only with --loss ce")
     if not args.target_classes and args.target_class_weight != 1:
         parser.error("--target-class-weight requires --target-classes")
+    if args.ema and (
+        not 0 < args.ema_decay < 1
+        or args.ema_start_epoch < 1
+        or args.ema_start_epoch > args.epochs_stage2
+    ):
+        parser.error(
+            "EMA requires --ema-decay between 0 and 1 and --ema-start-epoch "
+            "within the stage-2 epoch range"
+        )
     if args.epochs_supcon and (
         not math.isfinite(args.lr_supcon)
         or args.lr_supcon <= 0
@@ -660,6 +738,22 @@ def main() -> None:
     all_metrics.extend(stage_metrics)
 
     set_backbone_trainable(model, True)
+    ema_model = (
+        AveragedModel(
+            model,
+            device=device,
+            multi_avg_fn=get_ema_multi_avg_fn(args.ema_decay),
+            use_buffers=True,
+        )
+        if args.ema
+        else None
+    )
+    if ema_model is not None:
+        best_score = -1.0
+        print(
+            f"EMA: decay={args.ema_decay} start=stage2 epoch {args.ema_start_epoch}; "
+            "best_model.pt will contain EMA weights"
+        )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr_finetune, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs_stage2))
     best_score, stage_metrics = train_stage(
@@ -676,6 +770,7 @@ def main() -> None:
         class_to_idx,
         best_score,
         args.early_stopping_patience,
+        ema_model,
     )
     all_metrics.extend(stage_metrics)
 
@@ -684,7 +779,15 @@ def main() -> None:
     checkpoint_path = args.output_dir / "checkpoints" / "best_model.pt"
     checkpoint = load_model_state(checkpoint_path, model, device)
     save_final_classification_report(model, val_loader, "val", class_to_idx, device, args.output_dir, args.max_batches)
-    print(f"best checkpoint val macro_f1: {checkpoint['val_macro_f1']:.4f}")
+    print(
+        f"best checkpoint val macro_f1: {checkpoint['val_macro_f1']:.4f} "
+        f"({checkpoint.get('model_kind', 'raw')})"
+    )
+    if "comparison_val_macro_f1" in checkpoint:
+        print(
+            f"normal model val macro_f1 at the same epoch: "
+            f"{checkpoint['comparison_val_macro_f1']:.4f}"
+        )
     print(f"checkpoint: {checkpoint_path}")
 
 

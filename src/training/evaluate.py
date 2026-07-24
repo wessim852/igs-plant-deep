@@ -78,6 +78,7 @@ def load_checkpoint(path: Path, device: torch.device):
         except TypeError as error:
             raise RuntimeError("This PyTorch build does not support safe weights-only checkpoint loading") from error
     class_to_idx = checkpoint.get("class_to_idx", CLASS_TO_IDX)
+    print(f"checkpoint weights: {checkpoint.get('model_kind', 'raw')}")
     model = make_model(len(class_to_idx))
     model.load_state_dict(checkpoint["model"])
     model.to(device)
