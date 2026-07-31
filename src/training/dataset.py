@@ -181,7 +181,6 @@ def build_dataloaders(
     batch_size: int,
     num_workers: int,
     output_dir: Path | None = None,
-    augmentation: str = "baseline",
     seed: int = 42,
 ):
     splits_dir = Path(splits_dir)
@@ -189,7 +188,7 @@ def build_dataloaders(
     val_csv = splits_dir / "val.csv"
     assert_no_overlap(train_csv, val_csv, splits_dir / "test.csv")
 
-    train_ds = PlantDataset(train_csv, get_transforms("train", augmentation))
+    train_ds = PlantDataset(train_csv, get_transforms("train"))
     val_ds = PlantDataset(val_csv, get_transforms("val"))
     if output_dir:
         save_label_encoder(Path(output_dir) / "label_encoder.json")
