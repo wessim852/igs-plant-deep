@@ -218,7 +218,10 @@ def run_sahi(
             prediction["category_id"] = int(prediction["category_id"]) + 1
             predictions.append(prediction)
     predictions_path = output_dir / "predictions_coco.json"
-    predictions_path.write_text(json.dumps(predictions), encoding="utf-8")
+    predictions_path.write_text(
+        json.dumps(predictions, default=scalar),
+        encoding="utf-8",
+    )
     metrics = evaluate_coco(ground_truth_path, predictions_path, output_dir)
     (output_dir / "metrics_summary.json").write_text(
         json.dumps(metrics, indent=2) + "\n",
