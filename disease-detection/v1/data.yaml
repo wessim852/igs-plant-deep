@@ -1,0 +1,47 @@
+train: dataset/images/train
+val: dataset/images/val
+test: dataset/images/test
+names:
+  0: apricot_healthy
+  1: apricot_shot_hole
+  2: citrus_anthracnose
+  3: citrus_bacterial_blight
+  4: citrus_canker
+  5: citrus_curl_virus
+  6: citrus_deficiency_leaf
+  7: citrus_dry_leaf
+  8: citrus_healthy
+  9: citrus_sooty_mould
+  10: citrus_spider_mites
+  11: Grape_Black_Measles
+  12: Grape_Black_rot
+  13: Grape_Blight_Fungus
+  14: Grape_Downey_mildew
+  15: Grape_Healthy
+  16: Grape_Leaf_blight_Isariopsis_Leaf_Spot
+  17: Grape_Powdery_mildew
+  18: olive_anthracnose
+  19: olive_black_scale
+  20: olive_peacock_spot
+  21: olive_psyllid
+  22: olive_tuberculosis
+  23: Potato_Bacteria
+  24: Potato_Early_blight
+  25: Potato_healthy
+  26: Potato_Late_blight
+  27: Potato_Nematode
+  28: Potato_Pest
+  29: Potato_Virus
+  30: tomato_bacterial_spot
+  31: tomato_bacterial_wilt
+  32: tomato_early_blight
+  33: tomato_gray_mold
+  34: tomato_healthy
+  35: tomato_late_blight
+  36: tomato_leaf_miner
+  37: tomato_leaf_mold
+  38: tomato_mosaic_virus
+  39: tomato_powdery_mildew
+  40: tomato_septoria
+  41: tomato_spider_mites
+  42: tomato_yellow_leaf_curl_virus

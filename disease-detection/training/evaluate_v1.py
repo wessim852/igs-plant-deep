@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+from PIL import Image
+from pycocotools.coco import COCO
+from pycocotools.cocoeval import COCOeval
+from sahi import AutoDetectionModel
+from sahi.predict import get_sliced_prediction
+from tqdm import tqdm
+from ultralytics import YOLO
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DATA = ROOT / "v1" / "data.yaml"
+DEFAULT_CHECKPOINT = ROOT / "v1" / "runs" / "yolo11s_1024" / "weights" / "best.pt"
+DEFAULT_OUTPUT = ROOT / "v1" / "evaluation"
+
+
+def scalar(value: object) -> float:
+    if hasattr(value, "item"):
+        return float(value.item())
+    return float(value)
+
+
+def load_config(data_path: Path) -> tuple[Path, list[str]]:
+    config = yaml.safe_load(data_path.read_text(encoding="utf-8"))
+    dataset_root = Path(config.get("path", "dataset"))
+    if not dataset_root.is_absolute():
+        dataset_root = (data_path.parent / dataset_root).resolve()
+    names = config["names"]
+    if isinstance(names, dict):
+        names = [
+            names[index] if index in names else names[str(index)]
+            for index in range(len(names))
+        ]
+    return dataset_root, list(names)
+
+
+def write_standard_metrics(metrics: object, names: list[str], output_dir: Path) -> dict[str, float]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results = {
+        str(key): scalar(value)
+        for key, value in metrics.results_dict.items()
+    }
+    results.update(
+        {
+            "map50_95": float(metrics.box.map),
+            "map50": float(metrics.box.map50),
+            "recall": float(metrics.box.mr),
+            "precision": float(metrics.box.mp),
+            "fitness": scalar(metrics.fitness),
+        }
+    )
+    (output_dir / "metrics_summary.json").write_text(
+        json.dumps(results, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    class_summary = metrics.summary()
+    with (output_dir / "per_class_metrics.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+        fields = list(class_summary[0]) if class_summary else []
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(class_summary)
+
+    matrix = np.asarray(metrics.confusion_matrix.matrix)
+    if matrix.shape[0] == matrix.shape[1]:
+        if len(matrix) == len(names) + 1:
+            labels = [*names, "background"]
+        elif len(matrix) == len(names):
+            labels = names
+        else:
+            labels = [f"class_{index}" for index in range(len(matrix))]
+        with (output_dir / "confusion_matrix.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as file:
+            writer = csv.writer(file)
+            writer.writerow(["predicted/actual", *labels])
+            writer.writerows(
+                [label, *row]
+                for label, row in zip(labels, matrix.tolist())
+            )
+    return results
+
+
+def yolo_to_coco(
+    dataset_root: Path,
+    names: list[str],
+    output_path: Path,
+) -> list[dict[str, object]]:
+    manifest_path = dataset_root / "manifests" / "test.csv"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"test manifest not found: {manifest_path}")
+    images = []
+    annotations = []
+    rows = []
+    annotation_id = 1
+    with manifest_path.open(newline="", encoding="utf-8") as file:
+        for image_id, row in enumerate(csv.DictReader(file), 1):
+            image_path = dataset_root / row["image_path"]
+            label_path = dataset_root / row["label_path"]
+            with Image.open(image_path) as image:
+                width, height = image.size
+            images.append(
+                {
+                    "id": image_id,
+                    "file_name": row["image_path"],
+                    "width": width,
+                    "height": height,
+                }
+            )
+            rows.append({"id": image_id, "path": image_path})
+            for line in label_path.read_text(encoding="utf-8").splitlines():
+                class_id, center_x, center_y, box_width, box_height = map(float, line.split())
+                width_pixels = box_width * width
+                height_pixels = box_height * height
+                x = center_x * width - width_pixels / 2
+                y = center_y * height - height_pixels / 2
+                annotations.append(
+                    {
+                        "id": annotation_id,
+                        "image_id": image_id,
+                        "category_id": int(class_id) + 1,
+                        "bbox": [x, y, width_pixels, height_pixels],
+                        "area": width_pixels * height_pixels,
+                        "iscrowd": 0,
+                    }
+                )
+                annotation_id += 1
+    ground_truth = {
+        "info": {"description": "Disease detector V1 test set"},
+        "images": images,
+        "annotations": annotations,
+        "categories": [
+            {"id": index + 1, "name": name}
+            for index, name in enumerate(names)
+        ],
+    }
+    output_path.write_text(json.dumps(ground_truth), encoding="utf-8")
+    return rows
+
+
+def evaluate_coco(
+    ground_truth_path: Path,
+    predictions_path: Path,
+    output_dir: Path,
+) -> dict[str, float]:
+    coco_ground_truth = COCO(str(ground_truth_path))
+    predictions = json.loads(predictions_path.read_text(encoding="utf-8"))
+    if not predictions:
+        return {"map50_95": 0.0, "map50": 0.0, "recall_ar100": 0.0}
+    coco_predictions = coco_ground_truth.loadRes(str(predictions_path))
+    evaluation = COCOeval(coco_ground_truth, coco_predictions, "bbox")
+    evaluation.evaluate()
+    evaluation.accumulate()
+    capture = io.StringIO()
+    with contextlib.redirect_stdout(capture):
+        evaluation.summarize()
+    summary = capture.getvalue()
+    print(summary, end="")
+    (output_dir / "coco_summary.txt").write_text(summary, encoding="utf-8")
+    return {
+        "map50_95": float(evaluation.stats[0]),
+        "map50": float(evaluation.stats[1]),
+        "recall_ar100": float(evaluation.stats[8]),
+    }
+
+
+def run_sahi(
+    checkpoint: Path,
+    dataset_root: Path,
+    names: list[str],
+    output_dir: Path,
+    device: str,
+    confidence: float,
+    slice_size: int,
+    overlap: float,
+    nms_iou: float,
+    batch_size: int,
+) -> dict[str, float]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ground_truth_path = output_dir / "ground_truth_coco.json"
+    rows = yolo_to_coco(dataset_root, names, ground_truth_path)
+    detection_model = AutoDetectionModel.from_pretrained(
+        model_type="ultralytics",
+        model_path=str(checkpoint),
+        confidence_threshold=confidence,
+        device=device,
+    )
+    predictions = []
+    for row in tqdm(rows, desc="SAHI test inference", unit="image"):
+        result = get_sliced_prediction(
+            str(row["path"]),
+            detection_model,
+            slice_height=slice_size,
+            slice_width=slice_size,
+            overlap_height_ratio=overlap,
+            overlap_width_ratio=overlap,
+            perform_standard_pred=True,
+            postprocess_type="NMS",
+            postprocess_match_metric="IOU",
+            postprocess_match_threshold=nms_iou,
+            postprocess_class_agnostic=False,
+            batch_size=batch_size,
+            verbose=0,
+        )
+        for prediction in result.to_coco_predictions(image_id=row["id"]):
+            prediction["category_id"] = int(prediction["category_id"]) + 1
+            predictions.append(prediction)
+    predictions_path = output_dir / "predictions_coco.json"
+    predictions_path.write_text(json.dumps(predictions), encoding="utf-8")
+    metrics = evaluate_coco(ground_truth_path, predictions_path, output_dir)
+    (output_dir / "metrics_summary.json").write_text(
+        json.dumps(metrics, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return metrics
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Evaluate V1 with NMS and SAHI.")
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--imgsz", type=int, default=1024)
+    parser.add_argument("--nms-iou", type=float, default=0.7)
+    parser.add_argument("--sahi-nms-iou", type=float, default=0.5)
+    parser.add_argument("--sahi-confidence", type=float, default=0.001)
+    parser.add_argument("--slice-size", type=int, default=1024)
+    parser.add_argument("--slice-overlap", type=float, default=0.2)
+    parser.add_argument("--sahi-batch", type=int, default=4)
+    parser.add_argument("--skip-sahi", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.data.is_file():
+        raise FileNotFoundError(f"dataset config not found: {args.data}")
+    if not args.checkpoint.is_file():
+        raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
+    dataset_root, names = load_config(args.data.resolve())
+    output_root = args.output.resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    model = YOLO(str(args.checkpoint.resolve()))
+    standard = model.val(
+        data=str(args.data.resolve()),
+        split="test",
+        imgsz=args.imgsz,
+        batch=args.batch,
+        device=args.device,
+        workers=args.workers,
+        conf=0.001,
+        iou=args.nms_iou,
+        nms=True,
+        agnostic_nms=False,
+        plots=True,
+        save_json=True,
+        project=str(output_root),
+        name="standard_nms",
+        exist_ok=True,
+    )
+    standard_metrics = write_standard_metrics(
+        standard,
+        names,
+        output_root / "standard_nms",
+    )
+    comparison = {"standard_nms": standard_metrics}
+    if not args.skip_sahi:
+        comparison["sahi_nms"] = run_sahi(
+            args.checkpoint.resolve(),
+            dataset_root,
+            names,
+            output_root / "sahi_nms",
+            args.device,
+            args.sahi_confidence,
+            args.slice_size,
+            args.slice_overlap,
+            args.sahi_nms_iou,
+            args.sahi_batch,
+        )
+    (output_root / "evaluation_comparison.json").write_text(
+        json.dumps(comparison, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    main()
