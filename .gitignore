@@ -17,6 +17,7 @@ dataset/
 /disease-detection/training/*
 !/disease-detection/training/train_v1.py
 !/disease-detection/training/evaluate_v1.py
+!/disease-detection/training/train_detector_v1.py
 !/disease-detection/v1/
 /disease-detection/v1/*
 !/disease-detection/v1/data.yaml

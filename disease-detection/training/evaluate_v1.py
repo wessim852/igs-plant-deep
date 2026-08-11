@@ -19,9 +19,11 @@ from ultralytics import YOLO
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "v1" / "data.yaml"
-DEFAULT_CHECKPOINT = ROOT / "v1" / "runs" / "yolo11s_1024" / "weights" / "best.pt"
-DEFAULT_OUTPUT = ROOT / "v1" / "evaluation"
+DEFAULT_DATA = ROOT / "species-disease-v1" / "data.yaml"
+DEFAULT_CHECKPOINT = (
+    ROOT / "species-disease-v1" / "runs" / "yolo11s_1280" / "weights" / "best.pt"
+)
+DEFAULT_OUTPUT = ROOT / "detector-v1-evaluation"
 
 
 def scalar(value: object) -> float:
@@ -97,10 +99,11 @@ def yolo_to_coco(
     dataset_root: Path,
     names: list[str],
     output_path: Path,
+    split: str,
 ) -> list[dict[str, object]]:
-    manifest_path = dataset_root / "manifests" / "test.csv"
+    manifest_path = dataset_root / "manifests" / f"{split}.csv"
     if not manifest_path.is_file():
-        raise FileNotFoundError(f"test manifest not found: {manifest_path}")
+        raise FileNotFoundError(f"{split} manifest not found: {manifest_path}")
     images = []
     annotations = []
     rows = []
@@ -156,8 +159,7 @@ def evaluate_coco(
     output_dir: Path,
 ) -> dict[str, float]:
     coco_ground_truth = COCO(str(ground_truth_path))
-    predictions = json.loads(predictions_path.read_text(encoding="utf-8"))
-    if not predictions:
+    if predictions_path.stat().st_size == 2:  # run_sahi writes an empty list as []
         return {"map50_95": 0.0, "map50": 0.0, "recall_ar100": 0.0}
     coco_predictions = coco_ground_truth.loadRes(str(predictions_path))
     evaluation = COCOeval(coco_ground_truth, coco_predictions, "bbox")
@@ -187,41 +189,44 @@ def run_sahi(
     overlap: float,
     nms_iou: float,
     batch_size: int,
+    split: str,
 ) -> dict[str, float]:
     output_dir.mkdir(parents=True, exist_ok=True)
     ground_truth_path = output_dir / "ground_truth_coco.json"
-    rows = yolo_to_coco(dataset_root, names, ground_truth_path)
+    rows = yolo_to_coco(dataset_root, names, ground_truth_path, split)
     detection_model = AutoDetectionModel.from_pretrained(
         model_type="ultralytics",
         model_path=str(checkpoint),
         confidence_threshold=confidence,
         device=device,
     )
-    predictions = []
-    for row in tqdm(rows, desc="SAHI test inference", unit="image"):
-        result = get_sliced_prediction(
-            str(row["path"]),
-            detection_model,
-            slice_height=slice_size,
-            slice_width=slice_size,
-            overlap_height_ratio=overlap,
-            overlap_width_ratio=overlap,
-            perform_standard_pred=True,
-            postprocess_type="NMS",
-            postprocess_match_metric="IOU",
-            postprocess_match_threshold=nms_iou,
-            postprocess_class_agnostic=False,
-            batch_size=batch_size,
-            verbose=0,
-        )
-        for prediction in result.to_coco_predictions(image_id=row["id"]):
-            prediction["category_id"] = int(prediction["category_id"]) + 1
-            predictions.append(prediction)
     predictions_path = output_dir / "predictions_coco.json"
-    predictions_path.write_text(
-        json.dumps(predictions, default=scalar),
-        encoding="utf-8",
-    )
+    with predictions_path.open("w", encoding="utf-8") as file:
+        file.write("[")
+        first = True
+        for row in tqdm(rows, desc=f"SAHI {split} inference", unit="image"):
+            result = get_sliced_prediction(
+                str(row["path"]),
+                detection_model,
+                slice_height=slice_size,
+                slice_width=slice_size,
+                overlap_height_ratio=overlap,
+                overlap_width_ratio=overlap,
+                perform_standard_pred=True,
+                postprocess_type="NMS",
+                postprocess_match_metric="IOU",
+                postprocess_match_threshold=nms_iou,
+                postprocess_class_agnostic=False,
+                batch_size=batch_size,
+                verbose=0,
+            )
+            for prediction in result.to_coco_predictions(image_id=row["id"]):
+                prediction["category_id"] = int(prediction["category_id"]) + 1
+                if not first:
+                    file.write(",")
+                json.dump(prediction, file, default=scalar)
+                first = False
+        file.write("]")
     metrics = evaluate_coco(ground_truth_path, predictions_path, output_dir)
     (output_dir / "metrics_summary.json").write_text(
         json.dumps(metrics, indent=2) + "\n",
@@ -238,7 +243,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--imgsz", type=int, default=1024)
+    parser.add_argument("--imgsz", type=int, default=1280)
     parser.add_argument("--nms-iou", type=float, default=0.7)
     parser.add_argument("--sahi-nms-iou", type=float, default=0.5)
     parser.add_argument("--sahi-confidence", type=float, default=0.001)
@@ -256,13 +261,13 @@ def main() -> None:
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
     dataset_root, names = load_config(args.data.resolve())
-    output_root = args.output.resolve()
+    output_root = args.output.resolve() / args.checkpoint.parent.parent.name
     output_root.mkdir(parents=True, exist_ok=True)
 
     model = YOLO(str(args.checkpoint.resolve()))
     standard = model.val(
         data=str(args.data.resolve()),
-        split="test",
+        split="val",
         imgsz=args.imgsz,
         batch=args.batch,
         device=args.device,
@@ -273,6 +278,7 @@ def main() -> None:
         agnostic_nms=False,
         plots=True,
         save_json=True,
+        augment=False,
         project=str(output_root),
         name="standard_nms",
         exist_ok=True,
@@ -295,6 +301,7 @@ def main() -> None:
             args.slice_overlap,
             args.sahi_nms_iou,
             args.sahi_batch,
+            "val",
         )
     (output_root / "evaluation_comparison.json").write_text(
         json.dumps(comparison, indent=2) + "\n",
