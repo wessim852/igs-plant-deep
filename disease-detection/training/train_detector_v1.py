@@ -17,14 +17,22 @@ from ultralytics.utils.torch_utils import torch_distributed_zero_first
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "detector-v1" / "splits" / "data.yaml"
-DEFAULT_PROJECT = ROOT / "detector-v1" / "runs"
+DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
+DEFAULT_PROJECT = ROOT / "detector-v1-crop-specific" / "runs"
 MINORITY_WEIGHTS = {
-    5: 4.0,  # phytophthora_blight
-    6: 3.0,  # leaf_rust
-    7: 2.0,  # stem_rust
-    9: 2.0,  # septoria_leaf_blotch
-    10: 1.5,  # fusarium_head_blight
+    4: 2.0,  # olive_leaf_spot
+    7: 3.0,  # pepper_powdery_mildew
+    8: 4.0,  # pepper_phytophthora_blight
+    11: 3.0,  # wheat_leaf_rust
+    12: 3.0,  # wheat_stem_rust
+    13: 1.5,  # wheat_stripe_rust
+    14: 2.0,  # wheat_septoria_leaf_blotch
+    15: 2.0,  # wheat_powdery_mildew
+    16: 1.5,  # wheat_fusarium_head_blight
+    17: 1.5,  # fig_leaf_spot
+    18: 1.5,  # fig_rust
+    20: 2.0,  # grape_powdery_mildew
+    22: 1.5,  # citrus_leaf_spot
 }
 
 
@@ -84,7 +92,7 @@ class MinorityWeightedTrainer(DetectionTrainer):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run a controlled detector-v1 augmentation experiment.")
+    parser = argparse.ArgumentParser(description="Train the crop-specific disease detector.")
     parser.add_argument("--experiment", choices=("baseline", "oversampled"), required=True)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--model", default="yolo11s.pt")

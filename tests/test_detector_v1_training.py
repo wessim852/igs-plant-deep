@@ -19,8 +19,8 @@ SPEC.loader.exec_module(MODULE)
 class DetectorV1TrainingTests(unittest.TestCase):
     def test_image_sampling_weights_use_max_class_weight_and_default(self) -> None:
         labels = [
-            {"cls": np.array([[0], [5]], dtype=np.float32)},
-            {"cls": np.array([[6]], dtype=np.float32)},
+            {"cls": np.array([[0], [8]], dtype=np.float32)},
+            {"cls": np.array([[11]], dtype=np.float32)},
             {"cls": np.array([[3]], dtype=np.float32)},
             {"cls": np.empty((0, 1), dtype=np.float32)},
         ]

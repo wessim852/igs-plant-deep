@@ -19,9 +19,14 @@ from ultralytics import YOLO
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "species-disease-v1" / "data.yaml"
+DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
 DEFAULT_CHECKPOINT = (
-    ROOT / "species-disease-v1" / "runs" / "yolo11s_1280" / "weights" / "best.pt"
+    ROOT
+    / "detector-v1-crop-specific"
+    / "runs"
+    / "yolo11s_640_oversampled"
+    / "weights"
+    / "best.pt"
 )
 DEFAULT_OUTPUT = ROOT / "detector-v1-evaluation"
 
@@ -34,9 +39,13 @@ def scalar(value: object) -> float:
 
 def load_config(data_path: Path) -> tuple[Path, list[str]]:
     config = yaml.safe_load(data_path.read_text(encoding="utf-8"))
-    dataset_root = Path(config.get("path", "dataset"))
-    if not dataset_root.is_absolute():
-        dataset_root = (data_path.parent / dataset_root).resolve()
+    configured_root = config.get("path")
+    if configured_root:
+        dataset_root = Path(configured_root)
+        if not dataset_root.is_absolute():
+            dataset_root = (data_path.parent / dataset_root).resolve()
+    else:
+        dataset_root = data_path.parent.parent.resolve()
     names = config["names"]
     if isinstance(names, dict):
         names = [
@@ -101,7 +110,7 @@ def yolo_to_coco(
     output_path: Path,
     split: str,
 ) -> list[dict[str, object]]:
-    manifest_path = dataset_root / "manifests" / f"{split}.csv"
+    manifest_path = dataset_root / "splits" / "manifests" / f"{split}.csv"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"{split} manifest not found: {manifest_path}")
     images = []
@@ -110,14 +119,16 @@ def yolo_to_coco(
     annotation_id = 1
     with manifest_path.open(newline="", encoding="utf-8") as file:
         for image_id, row in enumerate(csv.DictReader(file), 1):
-            image_path = dataset_root / row["image_path"]
-            label_path = dataset_root / row["label_path"]
+            image_relative = row.get("split_image_path") or row["image_path"]
+            label_relative = row.get("split_label_path") or row["label_path"]
+            image_path = dataset_root / image_relative
+            label_path = dataset_root / label_relative
             with Image.open(image_path) as image:
                 width, height = image.size
             images.append(
                 {
                     "id": image_id,
-                    "file_name": row["image_path"],
+                    "file_name": image_relative,
                     "width": width,
                     "height": height,
                 }
@@ -141,7 +152,7 @@ def yolo_to_coco(
                 )
                 annotation_id += 1
     ground_truth = {
-        "info": {"description": "Disease detector V1 test set"},
+        "info": {"description": f"Disease detector V1 {split} set"},
         "images": images,
         "annotations": annotations,
         "categories": [
@@ -243,7 +254,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--imgsz", type=int, default=1280)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--nms-iou", type=float, default=0.7)
     parser.add_argument("--sahi-nms-iou", type=float, default=0.5)
     parser.add_argument("--sahi-confidence", type=float, default=0.001)
@@ -261,13 +273,13 @@ def main() -> None:
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
     dataset_root, names = load_config(args.data.resolve())
-    output_root = args.output.resolve() / args.checkpoint.parent.parent.name
+    output_root = args.output.resolve() / args.checkpoint.parent.parent.name / args.split
     output_root.mkdir(parents=True, exist_ok=True)
 
     model = YOLO(str(args.checkpoint.resolve()))
     standard = model.val(
         data=str(args.data.resolve()),
-        split="val",
+        split=args.split,
         imgsz=args.imgsz,
         batch=args.batch,
         device=args.device,
@@ -301,7 +313,7 @@ def main() -> None:
             args.slice_overlap,
             args.sahi_nms_iou,
             args.sahi_batch,
-            "val",
+            args.split,
         )
     (output_root / "evaluation_comparison.json").write_text(
         json.dumps(comparison, indent=2) + "\n",

@@ -18,9 +18,10 @@ dataset/
 !/disease-detection/training/train_v1.py
 !/disease-detection/training/evaluate_v1.py
 !/disease-detection/training/train_detector_v1.py
-!/disease-detection/v1/
-/disease-detection/v1/*
-!/disease-detection/v1/data.yaml
+!/disease-detection/prepare-data/
+/disease-detection/prepare-data/*
+!/disease-detection/prepare-data/remap_detector_v1_crop_specific.py
+/disease-detection/v1/
 metadata/
 .agents/
 .codex/
