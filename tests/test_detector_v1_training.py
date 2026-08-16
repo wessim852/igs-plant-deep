@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -26,6 +28,24 @@ class DetectorV1TrainingTests(unittest.TestCase):
         ]
 
         self.assertEqual(MODULE.image_sampling_weights(labels), [4.0, 3.0, 1.0, 1.0])
+
+    def test_instance_weights_use_box_frequency_with_cap(self) -> None:
+        labels = [
+            {"cls": np.zeros((25, 1), dtype=np.float32)},
+            {"cls": np.array([[1]], dtype=np.float32)},
+            {"cls": np.empty((0, 1), dtype=np.float32)},
+        ]
+
+        class_weights = MODULE.instance_class_weights(labels)
+
+        self.assertEqual(class_weights, {0: 1.0, 1: 4.0})
+        self.assertEqual(MODULE.image_sampling_weights(labels, class_weights), [1.0, 4.0, 1.0])
+
+    def test_instance_aware_is_a_cli_experiment(self) -> None:
+        with patch.object(sys, "argv", [str(SCRIPT), "--experiment", "instance_aware"]):
+            args = MODULE.parse_args()
+
+        self.assertEqual(args.experiment, "instance_aware")
 
     def test_image_check_does_not_rewrite_jpeg(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
