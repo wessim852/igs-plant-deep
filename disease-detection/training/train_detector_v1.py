@@ -20,8 +20,8 @@ from ultralytics.utils.torch_utils import torch_distributed_zero_first
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
 DEFAULT_PROJECT = ROOT / "detector-v1-crop-specific" / "runs"
-INSTANCE_WEIGHT_POWER = 0.5
-MAX_INSTANCE_WEIGHT = 4.0
+IRFS_REPEAT_THRESHOLD = 0.05
+MAX_IRFS_REPEAT_FACTOR = 3.0
 MINORITY_WEIGHTS = {
     4: 2.0,  # olive_leaf_spot
     7: 3.0,  # pepper_powdery_mildew
@@ -59,15 +59,42 @@ def image_sampling_weights(
     ]
 
 
-def instance_class_weights(labels: list[dict]) -> dict[int, float]:
-    """Derive capped square-root inverse-frequency weights from box counts."""
-    counts = Counter(int(class_id) for label in labels for class_id in label["cls"].reshape(-1))
-    if not counts:
+def irfs_class_repeat_factors(
+    labels: list[dict],
+    threshold: float = IRFS_REPEAT_THRESHOLD,
+    max_repeat_factor: float = MAX_IRFS_REPEAT_FACTOR,
+) -> dict[int, float]:
+    """Calculate IRFS factors from the geometric mean of image and box frequencies."""
+    if threshold <= 0:
+        raise ValueError("IRFS threshold must be positive")
+    if max_repeat_factor < 1:
+        raise ValueError("IRFS maximum repeat factor must be at least 1")
+    if not labels:
         return {}
-    majority_count = max(counts.values())
+
+    image_counts: Counter[int] = Counter()
+    box_counts: Counter[int] = Counter()
+    for label in labels:
+        class_ids = [int(class_id) for class_id in label["cls"].reshape(-1)]
+        image_counts.update(set(class_ids))
+        box_counts.update(class_ids)
+
+    total_boxes = sum(box_counts.values())
+    if not total_boxes:
+        return {}
+
     return {
-        class_id: min((majority_count / count) ** INSTANCE_WEIGHT_POWER, MAX_INSTANCE_WEIGHT)
-        for class_id, count in counts.items()
+        class_id: min(
+            max(
+                1.0,
+                math.sqrt(
+                    threshold
+                    / math.sqrt((image_counts[class_id] / len(labels)) * (box_count / total_boxes))
+                ),
+            ),
+            max_repeat_factor,
+        )
+        for class_id, box_count in box_counts.items()
     }
 
 
@@ -76,6 +103,9 @@ class WeightedSamplingTrainer(DetectionTrainer):
 
     def sampling_weights(self, labels: list[dict]) -> list[float]:
         raise NotImplementedError
+
+    def samples_per_epoch(self, sampling_weights: list[float]) -> int:
+        return len(sampling_weights)
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
         if mode != "train":
@@ -87,12 +117,14 @@ class WeightedSamplingTrainer(DetectionTrainer):
             dataset = self.build_dataset(dataset_path, mode, batch_size)
 
         batch_size = min(batch_size, len(dataset))
-        batches = math.ceil(len(dataset) / batch_size)
+        sampling_weights = self.sampling_weights(dataset.labels)
+        num_samples = self.samples_per_epoch(sampling_weights)
+        batches = math.ceil(num_samples / batch_size)
         workers = min(os.cpu_count() or 1, self.args.workers, 0 if batches <= 1 else batches)
         sampler_generator = torch.Generator().manual_seed(self.args.seed)
         sampler = WeightedRandomSampler(
-            self.sampling_weights(dataset.labels),
-            num_samples=len(dataset),
+            sampling_weights,
+            num_samples=num_samples,
             replacement=True,
             generator=sampler_generator,
         )
@@ -107,7 +139,7 @@ class WeightedSamplingTrainer(DetectionTrainer):
             collate_fn=getattr(dataset, "collate_fn", None),
             worker_init_fn=seed_worker,
             generator=loader_generator,
-            drop_last=bool(self.args.compile) and len(dataset) % batch_size != 0,
+            drop_last=bool(self.args.compile) and num_samples % batch_size != 0,
         )
 
 
@@ -118,11 +150,14 @@ class MinorityWeightedTrainer(WeightedSamplingTrainer):
         return image_sampling_weights(labels)
 
 
-class InstanceAwareTrainer(WeightedSamplingTrainer):
-    """Sample images using class rarity calculated from annotation instances."""
+class IRFSTrainer(WeightedSamplingTrainer):
+    """Repeat images using combined image-level and instance-level class rarity."""
 
     def sampling_weights(self, labels: list[dict]) -> list[float]:
-        return image_sampling_weights(labels, instance_class_weights(labels))
+        return image_sampling_weights(labels, irfs_class_repeat_factors(labels))
+
+    def samples_per_epoch(self, sampling_weights: list[float]) -> int:
+        return math.ceil(sum(sampling_weights))
 
 
 def parse_args() -> argparse.Namespace:
@@ -157,7 +192,7 @@ def main() -> None:
     trainers = {
         "baseline": None,
         "oversampled": MinorityWeightedTrainer,
-        "instance_aware": InstanceAwareTrainer,
+        "instance_aware": IRFSTrainer,
     }
     model.train(
         trainer=trainers[args.experiment],
