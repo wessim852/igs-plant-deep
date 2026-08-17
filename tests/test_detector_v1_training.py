@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -14,6 +14,7 @@ from PIL import Image
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "disease-detection" / "training" / "train_detector_v1.py"
+P2_MODEL = SCRIPT.with_name("yolo11s-p2.yaml")
 SPEC = importlib.util.spec_from_file_location("train_detector_v1", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
@@ -90,6 +91,50 @@ class DetectorV1TrainingTests(unittest.TestCase):
             args = MODULE.parse_args()
 
         self.assertEqual(args.experiment, "instance_aware")
+
+    def test_p2_model_has_four_detection_strides(self) -> None:
+        model = MODULE.YOLO(str(P2_MODEL))
+
+        self.assertEqual(model.model.model[-1].stride.tolist(), [4.0, 8.0, 16.0, 32.0])
+
+    def test_p2_model_preserves_pretrained_layers(self) -> None:
+        stock_state = MODULE.YOLO("yolo11s.yaml").model.state_dict()
+        p2_state = MODULE.YOLO(str(P2_MODEL)).model.state_dict()
+        reusable = {
+            key: value
+            for key, value in stock_state.items()
+            if key.startswith("model.") and int(key.split(".")[1]) < 23
+        }
+
+        self.assertTrue(reusable)
+        self.assertEqual(
+            {key: value.shape for key, value in reusable.items()},
+            {key: p2_state[key].shape for key in reusable},
+        )
+
+    def test_custom_model_loads_pretrained_weights(self) -> None:
+        detector = Mock()
+        with patch.object(MODULE, "YOLO", return_value=detector) as yolo:
+            result = MODULE.load_training_model(str(P2_MODEL), "yolo11s.pt", None)
+
+        yolo.assert_called_once_with(str(P2_MODEL))
+        detector.load.assert_called_once_with("yolo11s.pt")
+        self.assertIs(result, detector)
+
+        with self.assertRaisesRegex(ValueError, "YAML model"):
+            MODULE.load_training_model("yolo11s.pt", "other.pt", None)
+
+    def test_resume_loads_only_the_training_checkpoint(self) -> None:
+        checkpoint = Path("runs/p2/weights/last.pt")
+        detector = Mock()
+        with patch.object(MODULE, "YOLO", return_value=detector) as yolo:
+            result = MODULE.load_training_model("ignored.yaml", None, checkpoint)
+
+        yolo.assert_called_once_with(str(checkpoint.resolve()))
+        detector.load.assert_not_called()
+        self.assertIs(result, detector)
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            MODULE.load_training_model("ignored.yaml", "yolo11s.pt", checkpoint)
 
     def test_image_check_does_not_rewrite_jpeg(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

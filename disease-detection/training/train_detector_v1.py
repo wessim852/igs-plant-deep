@@ -165,6 +165,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--experiment", choices=("baseline", "oversampled", "instance_aware"), required=True)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--model", default="yolo11s.pt")
+    parser.add_argument("--weights", help="checkpoint used to initialize a custom model YAML")
     parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
     parser.add_argument("--name")
     parser.add_argument("--epochs", type=int, default=100)
@@ -178,6 +179,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def load_training_model(model: str, weights: str | None, resume: Path | None) -> YOLO:
+    """Load a checkpoint, or initialize a custom architecture from compatible weights."""
+    if resume:
+        if weights:
+            raise ValueError("--weights cannot be combined with --resume")
+        return YOLO(str(resume.resolve()))
+    if weights and Path(model).suffix.lower() not in {".yaml", ".yml"}:
+        raise ValueError("--weights requires a YAML model architecture")
+    detector = YOLO(model)
+    if weights:
+        detector.load(weights)
+    return detector
+
+
 def main() -> None:
     args = parse_args()
     if not args.data.is_file():
@@ -188,7 +203,7 @@ def main() -> None:
     # The split files are hardlinks to canonical images, so never let the scanner rewrite malformed JPEGs in place.
     data_utils.check_image = check_image_read_only
     name = args.name or f"{Path(args.model).stem}_{args.imgsz}_{args.experiment}"
-    model = YOLO(str(args.resume.resolve()) if args.resume else args.model)
+    model = load_training_model(args.model, args.weights, args.resume)
     trainers = {
         "baseline": None,
         "oversampled": MinorityWeightedTrainer,
