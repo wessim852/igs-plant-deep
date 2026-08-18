@@ -244,12 +244,6 @@ def main() -> None:
         copy_paste=0.0,
         close_mosaic=15,
         augmentations=[
-            A.RandomShadow(
-                shadow_roi=(0.0, 0.0, 1.0, 1.0),
-                num_shadows_limit=(1, 1),
-                shadow_intensity_range=(0.7, 0.9),
-                p=0.12,
-            ),
             A.GaussianBlur(blur_limit=(3, 3), sigma_limit=(0.1, 1.0), p=0.07),
         ],
     )
