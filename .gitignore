@@ -22,6 +22,7 @@ dataset/
 !/disease-detection/prepare-data/
 /disease-detection/prepare-data/*
 !/disease-detection/prepare-data/remap_detector_v1_crop_specific.py
+!/disease-detection/prepare-data/remap_detector_v1_disease_centric.py
 /disease-detection/v1/
 metadata/
 .agents/
