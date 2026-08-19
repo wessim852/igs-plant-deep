@@ -45,6 +45,40 @@ class DiseaseCentricDatasetTests(unittest.TestCase):
             "0 0.1 0.2 0.3 0.4\n6 0.5 0.6 0.2 0.1\n11 0.4 0.3 0.2 0.1\n",
         )
 
+    def test_negative_splits_respect_groups_and_existing_assignments(self) -> None:
+        def sample(
+            sample_id: str,
+            group_keys: tuple[str, ...],
+            forced_split: str | None = None,
+        ) -> MODULE.NegativeSample:
+            return MODULE.NegativeSample(
+                row={"sample_id": sample_id, "sha256": sample_id, "crop": "tomato"},
+                image_source=Path(f"{sample_id}.jpg"),
+                group_keys=group_keys,
+                forced_split=forced_split,
+            )
+
+        samples = [
+            sample("one", ("source_group:pair",)),
+            sample("two", ("source_group:pair",)),
+            sample("forced", ("sha256:forced",), "train"),
+            sample("linked", ("source_group:existing",)),
+        ]
+        positive_rows = [
+            {
+                "split": "val",
+                "sha256": "positive",
+                "source_group": "existing",
+            }
+        ]
+
+        assignments, group_ids = MODULE.assign_negative_splits(samples, positive_rows)
+
+        self.assertEqual(assignments[0], assignments[1])
+        self.assertEqual(group_ids[0], group_ids[1])
+        self.assertEqual(assignments[2], "train")
+        self.assertEqual(assignments[3], "val")
+
 
 if __name__ == "__main__":
     unittest.main()

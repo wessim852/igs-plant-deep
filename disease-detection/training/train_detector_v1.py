@@ -22,6 +22,7 @@ DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
 DEFAULT_PROJECT = ROOT / "detector-v1-crop-specific" / "runs"
 IRFS_REPEAT_THRESHOLD = 0.05
 MAX_IRFS_REPEAT_FACTOR = 3.0
+DEFAULT_NEGATIVE_FRACTION = 0.20
 MINORITY_WEIGHTS = {
     4: 2.0,  # olive_leaf_spot
     7: 3.0,  # pepper_powdery_mildew
@@ -98,6 +99,40 @@ def irfs_class_repeat_factors(
     }
 
 
+def cap_negative_sampling_weights(
+    labels: list[dict],
+    sampling_weights: list[float],
+    max_negative_fraction: float,
+) -> list[float]:
+    """Scale empty-label images so their expected sampler share stays below the cap."""
+    if len(labels) != len(sampling_weights):
+        raise ValueError("labels and sampling weights must have the same length")
+    if not 0 < max_negative_fraction < 1:
+        raise ValueError("negative fraction must be between 0 and 1")
+
+    negative_mask = [len(label["cls"].reshape(-1)) == 0 for label in labels]
+    negative_weight = sum(
+        weight for weight, is_negative in zip(sampling_weights, negative_mask) if is_negative
+    )
+    positive_weight = sum(sampling_weights) - negative_weight
+    if not negative_weight:
+        return list(sampling_weights)
+    if not positive_weight:
+        raise ValueError("cannot cap negatives when the training split has no positive images")
+    if negative_weight / (positive_weight + negative_weight) <= max_negative_fraction:
+        return list(sampling_weights)
+
+    scale = (
+        max_negative_fraction
+        * positive_weight
+        / ((1 - max_negative_fraction) * negative_weight)
+    )
+    return [
+        weight * scale if is_negative else weight
+        for weight, is_negative in zip(sampling_weights, negative_mask)
+    ]
+
+
 class WeightedSamplingTrainer(DetectionTrainer):
     """Use weighted replacement sampling for the training loader only."""
 
@@ -160,9 +195,38 @@ class IRFSTrainer(WeightedSamplingTrainer):
         return math.ceil(sum(sampling_weights))
 
 
+class NegativeAwareIRFSTrainer(IRFSTrainer):
+    """Apply IRFS to diseased images while capping background-only sampling."""
+
+    max_negative_fraction = DEFAULT_NEGATIVE_FRACTION
+
+    def sampling_weights(self, labels: list[dict]) -> list[float]:
+        weights = super().sampling_weights(labels)
+        capped = cap_negative_sampling_weights(
+            labels,
+            weights,
+            self.max_negative_fraction,
+        )
+        negative_mask = [len(label["cls"].reshape(-1)) == 0 for label in labels]
+        negative_weight = sum(
+            weight for weight, is_negative in zip(capped, negative_mask) if is_negative
+        )
+        print(
+            "negative-aware sampler: "
+            f"images={len(labels)}, negatives={sum(negative_mask)}, "
+            f"expected_fraction={negative_weight / sum(capped):.3f}, "
+            f"samples_per_epoch={math.ceil(sum(capped))}"
+        )
+        return capped
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train the crop-specific disease detector.")
-    parser.add_argument("--experiment", choices=("baseline", "oversampled", "instance_aware"), required=True)
+    parser = argparse.ArgumentParser(description="Train a YOLO disease detector.")
+    parser.add_argument(
+        "--experiment",
+        choices=("baseline", "oversampled", "instance_aware", "negative_aware"),
+        required=True,
+    )
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--model", default="yolo11s.pt")
     parser.add_argument("--weights", help="checkpoint used to initialize a custom model YAML")
@@ -175,6 +239,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--negative-fraction",
+        type=float,
+        default=DEFAULT_NEGATIVE_FRACTION,
+        help="maximum expected empty-label share for the negative_aware sampler",
+    )
     parser.add_argument("--resume", type=Path, metavar="LAST_PT")
     return parser.parse_args()
 
@@ -199,6 +269,8 @@ def main() -> None:
         raise FileNotFoundError(f"dataset config not found: {args.data}")
     if args.resume and not args.resume.is_file():
         raise FileNotFoundError(f"resume checkpoint not found: {args.resume}")
+    if not 0 < args.negative_fraction < 1:
+        raise ValueError("--negative-fraction must be between 0 and 1")
 
     # The split files are hardlinks to canonical images, so never let the scanner rewrite malformed JPEGs in place.
     data_utils.check_image = check_image_read_only
@@ -208,7 +280,9 @@ def main() -> None:
         "baseline": None,
         "oversampled": MinorityWeightedTrainer,
         "instance_aware": IRFSTrainer,
+        "negative_aware": NegativeAwareIRFSTrainer,
     }
+    NegativeAwareIRFSTrainer.max_negative_fraction = args.negative_fraction
     model.train(
         trainer=trainers[args.experiment],
         data=str(args.data.resolve()),

@@ -52,6 +52,27 @@ class DetectorV1TrainingTests(unittest.TestCase):
             1.5,
         )
 
+    def test_negative_aware_sampler_caps_only_empty_label_images(self) -> None:
+        labels = [
+            {"cls": np.array([[0]], dtype=np.float32)},
+            {"cls": np.array([[1]], dtype=np.float32)},
+            {"cls": np.empty((0, 1), dtype=np.float32)},
+            {"cls": np.empty((0, 1), dtype=np.float32)},
+            {"cls": np.empty((0, 1), dtype=np.float32)},
+            {"cls": np.empty((0, 1), dtype=np.float32)},
+        ]
+        weights = [2.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+        capped = MODULE.cap_negative_sampling_weights(labels, weights, 0.20)
+
+        self.assertEqual(capped[:2], weights[:2])
+        for weight in capped[2:]:
+            self.assertAlmostEqual(weight, 0.1875)
+        self.assertAlmostEqual(sum(capped[2:]) / sum(capped), 0.20)
+
+        with self.assertRaisesRegex(ValueError, "between 0 and 1"):
+            MODULE.cap_negative_sampling_weights(labels, weights, 1.0)
+
     def test_irfs_loader_uses_repeat_length_and_seed(self) -> None:
         labels = [{"cls": np.array([[0]], dtype=np.float32)} for _ in range(99)]
         labels.append({"cls": np.array([[11]], dtype=np.float32)})
@@ -91,6 +112,23 @@ class DetectorV1TrainingTests(unittest.TestCase):
             args = MODULE.parse_args()
 
         self.assertEqual(args.experiment, "instance_aware")
+
+    def test_negative_aware_is_a_cli_experiment(self) -> None:
+        with patch.object(
+            sys,
+            "argv",
+            [
+                str(SCRIPT),
+                "--experiment",
+                "negative_aware",
+                "--negative-fraction",
+                "0.25",
+            ],
+        ):
+            args = MODULE.parse_args()
+
+        self.assertEqual(args.experiment, "negative_aware")
+        self.assertEqual(args.negative_fraction, 0.25)
 
     def test_p2_model_has_four_detection_strides(self) -> None:
         model = MODULE.YOLO(str(P2_MODEL))

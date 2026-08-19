@@ -9,12 +9,16 @@ import re
 import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "detector-v1-crop-specific"
-OUTPUT_ROOT = ROOT / "detector-v1-disease-centric"
+NEGATIVE_DATA_ROOT = ROOT / "disease-dataset"
+OUTPUT_ROOT = ROOT / "detector-v1-disease-centric-negatives"
 SPLITS = ("train", "val", "test")
+NEGATIVE_LABEL = "__negative__"
+NEGATIVE_SPLIT_RATIOS = {"train": 0.80, "val": 0.10, "test": 0.10}
 CLASSES = (
     "powdery_mildew",
     "early_blight",
@@ -56,6 +60,13 @@ CLASS_MAP = {
     "citrus_leaf_spot": "leaf_spot",
 }
 SOURCE_CLASSES = tuple(CLASS_MAP)
+
+
+class NegativeSample(NamedTuple):
+    row: dict[str, object]
+    image_source: Path
+    group_keys: tuple[str, ...]
+    forced_split: str | None
 
 
 def read_csv(path: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -126,6 +137,8 @@ def transform_row(row: dict[str, str]) -> dict[str, object]:
         "source_detector_class_id": source_class_id,
         "source_generic_label": row["generic_label"],
         "source_generic_class_id": row["generic_class_id"],
+        "is_negative": False,
+        "healthy_crop": "",
     }
 
 
@@ -148,6 +161,269 @@ def roboflow_group(row: dict[str, object]) -> str:
         return ""
     stem = re.sub(r"_(?:jpe?g|png)$", "", parts[0], flags=re.IGNORECASE)
     return f"{row.get('source_dataset', '')}:{stem.casefold()}"
+
+
+def negative_group_keys(row: dict[str, object]) -> tuple[str, ...]:
+    keys = {f"sha256:{row['sha256']}"}
+    if row.get("source_group"):
+        keys.add(f"source_group:{row['source_group']}")
+    roboflow_key = roboflow_group(row)
+    if roboflow_key:
+        keys.add(f"roboflow:{roboflow_key}")
+    return tuple(sorted(keys))
+
+
+def crop_from_dataset_name(dataset_name: str) -> str:
+    return dataset_name.removesuffix("-disease").casefold()
+
+
+def positive_brain_splits(source_root: Path) -> dict[str, set[str]]:
+    locations: dict[str, set[str]] = defaultdict(set)
+    for split in SPLITS:
+        rows, _ = read_csv(source_root / "splits" / "manifests" / f"{split}.csv")
+        for row in rows:
+            if row.get("brain_group_id"):
+                locations[row["brain_group_id"]].add(split)
+    return locations
+
+
+def load_negative_samples(
+    data_root: Path,
+    positive_hashes: set[str],
+    brain_splits: dict[str, set[str]],
+) -> tuple[list[NegativeSample], list[dict[str, object]]]:
+    samples = []
+    rejected = []
+    seen_hashes = set()
+    seen_sample_ids = set()
+    for dataset_root in sorted(path for path in data_root.iterdir() if path.is_dir()):
+        manifest_path = dataset_root / "manifest.csv"
+        if not manifest_path.is_file():
+            continue
+        rows, _ = read_csv(manifest_path)
+        for source_row in rows:
+            if source_row.get("is_negative", "").casefold() != "true":
+                continue
+            image_source = dataset_root / source_row["image_path"]
+            label_source = dataset_root / source_row["label_path"]
+            if not image_source.is_file() or not label_source.is_file():
+                raise FileNotFoundError(f"missing negative image or label: {image_source}")
+            if label_source.read_text(encoding="utf-8").strip():
+                raise ValueError(f"negative label must be empty: {label_source}")
+            sha256 = file_sha256(image_source)
+            if sha256 != source_row["sha256"]:
+                raise ValueError(f"image hash changed: {image_source}")
+            if sha256 in positive_hashes:
+                raise ValueError(f"healthy negative duplicates a diseased image: {image_source}")
+            if sha256 in seen_hashes:
+                raise ValueError(f"duplicate healthy negative SHA-256: {image_source}")
+            seen_hashes.add(sha256)
+
+            linked_splits = brain_splits.get(source_row.get("brain_group_id", ""), set())
+            if linked_splits - {"train"}:
+                rejected.append(
+                    {
+                        "crop": crop_from_dataset_name(dataset_root.name),
+                        "image_path": image_source.relative_to(data_root).as_posix(),
+                        "sha256": sha256,
+                        "brain_group_id": source_row.get("brain_group_id", ""),
+                        "linked_positive_splits": "|".join(sorted(linked_splits)),
+                        "reason": (
+                            "healthy candidate is Brain-linked to a diseased validation/test "
+                            "sample; excluded to avoid leakage or contradictory supervision"
+                        ),
+                    }
+                )
+                continue
+
+            sample_id = f"detector_v1_negative_{sha256[:16]}"
+            if sample_id in seen_sample_ids:
+                raise ValueError(f"negative sample ID collision: {sample_id}")
+            seen_sample_ids.add(sample_id)
+            crop = crop_from_dataset_name(dataset_root.name)
+            image_path = Path("images") / f"{sample_id}{image_source.suffix.lower()}"
+            label_path = Path("labels") / f"{sample_id}.txt"
+            row: dict[str, object] = {
+                "sample_id": sample_id,
+                "image_path": image_path.as_posix(),
+                "label_path": label_path.as_posix(),
+                "annotation_path": label_path.as_posix(),
+                "annotation_format": "YOLO background-only image (empty label)",
+                "crop": crop,
+                "label": NEGATIVE_LABEL,
+                "class_id": -1,
+                "generic_label": NEGATIVE_LABEL,
+                "generic_class_id": -1,
+                "original_label": "healthy",
+                "original_labels": "healthy",
+                "original_class_id": "",
+                "original_class_ids": "",
+                "mapping_reason": "verified healthy image retained as a background-only negative",
+                "box_count": 0,
+                "original_box_count": 0,
+                "selected_original_box_count": 0,
+                "dropped_other_class_boxes": 0,
+                "original_dataset": dataset_root.name,
+                "original_image_path": source_row["image_path"],
+                "original_annotation_path": source_row["label_path"],
+                "source_dataset": source_row.get("source_dataset", ""),
+                "source_partition": source_row.get("source_partition", ""),
+                "source_image": source_row.get("source_image", ""),
+                "source_annotation": source_row.get("source_annotation", ""),
+                "source_license": source_row.get("source_license", ""),
+                "source_url": source_row.get("source_url", ""),
+                "source_group": source_row.get("source_group", ""),
+                "brain_group_id": source_row.get("brain_group_id", ""),
+                "sha256": sha256,
+                "source_sha256": sha256,
+                "merged_duplicate_sources": source_row.get("merged_duplicate_sources", ""),
+                "split": "",
+                "split_policy": source_row.get("split_policy", "")
+                or "group-aware healthy negative split required",
+                "source_detector_label": "",
+                "source_detector_class_id": "",
+                "source_generic_label": "healthy",
+                "source_generic_class_id": "",
+                "is_negative": True,
+                "healthy_crop": crop,
+            }
+            forced_split = source_row.get("split_policy")
+            samples.append(
+                NegativeSample(
+                    row=row,
+                    image_source=image_source,
+                    group_keys=negative_group_keys({**source_row, "sha256": sha256}),
+                    forced_split=forced_split if forced_split in SPLITS else None,
+                )
+            )
+    return samples, rejected
+
+
+def assign_negative_splits(
+    samples: list[NegativeSample],
+    positive_rows: list[dict[str, object]],
+) -> tuple[dict[int, str], dict[int, str]]:
+    parent = list(range(len(samples)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    leaders = {}
+    for index, sample in enumerate(samples):
+        for key in sample.group_keys:
+            if key in leaders:
+                union(index, leaders[key])
+            else:
+                leaders[key] = index
+    groups: dict[int, list[int]] = defaultdict(list)
+    for index in range(len(samples)):
+        groups[find(index)].append(index)
+
+    positive_key_splits: dict[str, set[str]] = defaultdict(set)
+    positive_brain_splits: dict[str, set[str]] = defaultdict(set)
+    for row in positive_rows:
+        for key in negative_group_keys(row):
+            positive_key_splits[key].add(str(row["split"]))
+        if row.get("brain_group_id"):
+            positive_brain_splits[str(row["brain_group_id"])].add(str(row["split"]))
+
+    group_ids = {
+        root: "negative_"
+        + hashlib.sha256(
+            "\n".join(
+                sorted(str(samples[index].row["sample_id"]) for index in indices)
+            ).encode()
+        ).hexdigest()[:16]
+        for root, indices in groups.items()
+    }
+    group_crop_counts = {
+        root: Counter(str(samples[index].row["crop"]) for index in indices)
+        for root, indices in groups.items()
+    }
+    total_crop_counts = Counter(
+        str(sample.row["crop"]) for sample in samples
+    )
+    target_sizes = {
+        split: len(samples) * NEGATIVE_SPLIT_RATIOS[split] for split in SPLITS
+    }
+    target_crop_counts = {
+        split: {
+            crop: count * NEGATIVE_SPLIT_RATIOS[split]
+            for crop, count in total_crop_counts.items()
+        }
+        for split in SPLITS
+    }
+    assigned_sizes = Counter()
+    assigned_crops = {split: Counter() for split in SPLITS}
+    group_assignments = {}
+
+    def assign(root: int, split: str) -> None:
+        group_assignments[root] = split
+        assigned_sizes[split] += len(groups[root])
+        assigned_crops[split].update(group_crop_counts[root])
+
+    for root, indices in groups.items():
+        positive_required = set()
+        for index in indices:
+            for key in samples[index].group_keys:
+                positive_required.update(positive_key_splits.get(key, set()))
+            brain_group_id = str(samples[index].row.get("brain_group_id", ""))
+            positive_required.update(positive_brain_splits.get(brain_group_id, set()))
+        required = positive_required or {
+            samples[index].forced_split
+            for index in indices
+            if samples[index].forced_split
+        }
+        if len(required) > 1:
+            raise RuntimeError(
+                f"negative group {group_ids[root]} is tied to multiple splits: {sorted(required)}"
+            )
+        if required:
+            assign(root, required.pop())
+
+    remaining = sorted(
+        (root for root in groups if root not in group_assignments),
+        key=lambda root: (-len(groups[root]), group_ids[root]),
+    )
+    for root in remaining:
+        def score(split: str) -> float:
+            total_error = sum(
+                (
+                    assigned_sizes[candidate]
+                    + (len(groups[root]) if candidate == split else 0)
+                    - target_sizes[candidate]
+                )
+                ** 2
+                for candidate in SPLITS
+            ) / max(len(samples) ** 2, 1)
+            crop_error = sum(
+                (
+                    assigned_crops[candidate][crop]
+                    + (group_crop_counts[root][crop] if candidate == split else 0)
+                    - target_crop_counts[candidate][crop]
+                )
+                ** 2
+                / max(total_crop_counts[crop] ** 2, 1)
+                for candidate in SPLITS
+                for crop in total_crop_counts
+            )
+            return total_error + crop_error
+
+        assign(root, min(SPLITS, key=lambda split: (score(split), split)))
+
+    assignments = {
+        index: group_assignments[find(index)] for index in range(len(samples))
+    }
+    sample_group_ids = {index: group_ids[find(index)] for index in range(len(samples))}
+    return assignments, sample_group_ids
 
 
 def split_hash(rows: list[dict[str, object]]) -> str:
@@ -213,7 +489,7 @@ def build_leakage_audit(
     rows: list[dict[str, object]],
     duplicate_pairs: list[dict[str, object]],
     source_split_ids: dict[str, set[str]],
-    output_split_ids: dict[str, set[str]],
+    output_positive_split_ids: dict[str, set[str]],
     source_name: str,
 ) -> dict[str, object]:
     split_by_filename = {
@@ -239,7 +515,8 @@ def build_leakage_audit(
     }
     checks = {
         "split_assignment_changes": sum(
-            source_split_ids[split] != output_split_ids[split] for split in SPLITS
+            source_split_ids[split] != output_positive_split_ids[split]
+            for split in SPLITS
         ),
         "cross_split_sample_ids": sum(len(parts) > 1 for parts in sample_locations.values()),
         "cross_split_sha256": cross_split_values(rows, "sha256"),
@@ -253,8 +530,12 @@ def build_leakage_audit(
         "missing_classes": {
             split: sorted(set(CLASSES) - labels)
             for split, labels in coverage.items()
-            if labels != set(CLASSES)
+            if not set(CLASSES) <= labels
         },
+        "negative_rows_with_boxes": sum(
+            row.get("is_negative") is True and int(row["box_count"]) != 0
+            for row in rows
+        ),
     }
     scalar_failure = any(
         value
@@ -264,11 +545,23 @@ def build_leakage_audit(
     return {
         "passed": not scalar_failure and not visual_leaks and not checks["missing_classes"],
         "checks": checks,
-        "images": {split: len(output_split_ids[split]) for split in SPLITS},
+        "images": {
+            split: sum(row["split"] == split for row in rows) for split in SPLITS
+        },
+        "negative_images": {
+            split: sum(row["split"] == split and row.get("is_negative") is True for row in rows)
+            for split in SPLITS
+        },
         "taxonomy": "disease-centric classes aligned with m.xlsx",
         "classes": len(CLASSES),
-        "split_assignments": f"preserved from {source_name}",
-        "duplicate_evidence": "reused because output images are byte-identical hard links or copies",
+        "split_assignments": (
+            f"diseased samples preserved from {source_name}; "
+            "healthy negatives assigned with exact/source/Brain/Roboflow grouping"
+        ),
+        "duplicate_evidence": (
+            "positive audit reused because images are byte-identical hard links or copies; "
+            "negative exact hashes and grouping keys audited directly"
+        ),
     }
 
 
@@ -317,7 +610,7 @@ def transform_original_distribution(source_root: Path, output_root: Path) -> Non
     write_csv(output_root / "original_class_distribution.csv", output, list(output[0]))
 
 
-def build(source_root: Path, output_root: Path) -> None:
+def build(source_root: Path, negative_data_root: Path, output_root: Path) -> None:
     if source_root.resolve() == output_root.resolve():
         raise ValueError("refusing to overwrite the source dataset")
     if output_root.exists():
@@ -355,7 +648,26 @@ def build(source_root: Path, output_root: Path) -> None:
             label_output.write_text(remapped, encoding="utf-8")
             transformed_manifest.append(transformed)
             transformed_by_id[row["sample_id"]] = transformed
-        write_csv(building / "manifest.csv", transformed_manifest, list(transformed_manifest[0]))
+
+        positive_hashes = {str(row["sha256"]) for row in transformed_manifest}
+        negative_samples, rejected_negatives = load_negative_samples(
+            negative_data_root,
+            positive_hashes,
+            positive_brain_splits(source_root),
+        )
+        for sample in negative_samples:
+            row = sample.row
+            image_output = building / str(row["image_path"])
+            label_output = building / str(row["label_path"])
+            link_or_copy(sample.image_source, image_output)
+            label_output.write_text("", encoding="utf-8")
+            transformed_manifest.append(row)
+            transformed_by_id[str(row["sample_id"])] = row
+        write_csv(
+            building / "manifest.csv",
+            transformed_manifest,
+            list(transformed_manifest[0]),
+        )
 
         labels_by_filename = {
             Path(str(row["image_path"])).name: str(row["label"])
@@ -367,8 +679,21 @@ def build(source_root: Path, output_root: Path) -> None:
 
         rejected, rejected_fields = read_csv(source_root / "rejected.csv")
         write_csv(building / "rejected.csv", rejected, rejected_fields)
+        write_csv(
+            building / "rejected_negatives.csv",
+            rejected_negatives,
+            [
+                "crop",
+                "image_path",
+                "sha256",
+                "brain_group_id",
+                "linked_positive_splits",
+                "reason",
+            ],
+        )
 
         source_split_ids: dict[str, set[str]] = {}
+        output_positive_split_ids: dict[str, set[str]] = {}
         output_split_ids: dict[str, set[str]] = {}
         split_rows: dict[str, list[dict[str, object]]] = {}
         all_split_rows = []
@@ -399,11 +724,50 @@ def build(source_root: Path, output_root: Path) -> None:
                     building / str(transformed["split_label_path"]),
                 )
             split_rows[split] = transformed_rows
-            output_split_ids[split] = {str(row["sample_id"]) for row in transformed_rows}
+            output_positive_split_ids[split] = {
+                str(row["sample_id"]) for row in transformed_rows
+            }
+
+        negative_assignments, negative_group_ids = assign_negative_splits(
+            negative_samples,
+            all_split_rows,
+        )
+        for index, sample in enumerate(negative_samples):
+            split = negative_assignments[index]
+            row = sample.row
+            image_name = Path(str(row["image_path"])).name
+            label_name = Path(str(row["label_path"])).name
+            transformed = {
+                **row,
+                "split": split,
+                "split_policy": (
+                    "grouped healthy negative; " + str(row["split_policy"])
+                ),
+                "leakage_group_id": negative_group_ids[index],
+                "split_image_path": f"splits/images/{split}/{image_name}",
+                "split_label_path": f"splits/labels/{split}/{label_name}",
+            }
+            split_rows[split].append(transformed)
+            all_split_rows.append(transformed)
+            split_summary[split, NEGATIVE_LABEL, "images"] += 1
+            link_or_copy(
+                building / str(transformed["image_path"]),
+                building / str(transformed["split_image_path"]),
+            )
+            link_or_copy(
+                building / str(transformed["label_path"]),
+                building / str(transformed["split_label_path"]),
+            )
+
+        for split in SPLITS:
+            split_rows[split].sort(key=lambda row: str(row["sample_id"]))
+            output_split_ids[split] = {
+                str(row["sample_id"]) for row in split_rows[split]
+            }
             write_csv(
                 building / "splits" / "manifests" / f"{split}.csv",
-                transformed_rows,
-                list(transformed_rows[0]),
+                split_rows[split],
+                list(split_rows[split][0]),
             )
 
         if set().union(*output_split_ids.values()) != set(transformed_by_id):
@@ -427,6 +791,28 @@ def build(source_root: Path, output_root: Path) -> None:
             distribution,
             ["class_id", "label", "images", "boxes"],
         )
+        negative_distribution = [
+            {
+                "crop": crop,
+                "images": sum(
+                    row.get("is_negative") is True and row["crop"] == crop
+                    for row in transformed_manifest
+                ),
+                "boxes": 0,
+            }
+            for crop in sorted(
+                {
+                    str(row["crop"])
+                    for row in transformed_manifest
+                    if row.get("is_negative") is True
+                }
+            )
+        ]
+        write_csv(
+            building / "negative_distribution.csv",
+            negative_distribution,
+            ["crop", "images", "boxes"],
+        )
         split_distribution = [
             {
                 "split": split,
@@ -438,6 +824,16 @@ def build(source_root: Path, output_root: Path) -> None:
             for split in SPLITS
             for label in CLASSES
         ]
+        split_distribution.extend(
+            {
+                "split": split,
+                "class_id": -1,
+                "label": NEGATIVE_LABEL,
+                "images": split_summary[split, NEGATIVE_LABEL, "images"],
+                "boxes": 0,
+            }
+            for split in SPLITS
+        )
         write_csv(
             building / "splits" / "split_summary.csv",
             split_distribution,
@@ -452,13 +848,28 @@ def build(source_root: Path, output_root: Path) -> None:
             {**row, "labels": "|".join(sorted(labels_by_group[row["leakage_group_id"]]))}
             for row in source_groups
         ]
+        negative_group_members: dict[str, list[int]] = defaultdict(list)
+        for index, group_id in negative_group_ids.items():
+            negative_group_members[group_id].append(index)
+        group_rows.extend(
+            {
+                "leakage_group_id": group_id,
+                "split": negative_assignments[indices[0]],
+                "images": len(indices),
+                "labels": NEGATIVE_LABEL,
+                "crops": "|".join(
+                    sorted({str(negative_samples[index].row["crop"]) for index in indices})
+                ),
+            }
+            for group_id, indices in sorted(negative_group_members.items())
+        )
         write_csv(building / "splits" / "leakage_groups.csv", group_rows, list(group_rows[0]))
 
         audit = build_leakage_audit(
             all_split_rows,
             duplicate_pairs,
             source_split_ids,
-            output_split_ids,
+            output_positive_split_ids,
             source_root.name,
         )
         if not audit["passed"]:
@@ -472,10 +883,20 @@ def build(source_root: Path, output_root: Path) -> None:
         source_hashes = json.loads(
             (source_root / "splits" / "split_hashes.json").read_text(encoding="utf-8")
         )
-        if split_hashes != source_hashes:
-            raise RuntimeError("frozen split hashes changed")
+        positive_split_hashes = {
+            split: split_hash(
+                [row for row in rows if row.get("is_negative") is not True]
+            )
+            for split, rows in split_rows.items()
+        }
+        if positive_split_hashes != source_hashes:
+            raise RuntimeError("frozen positive split hashes changed")
         (building / "splits" / "split_hashes.json").write_text(
             json.dumps(split_hashes, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (building / "splits" / "positive_split_hashes.json").write_text(
+            json.dumps(positive_split_hashes, indent=2) + "\n",
             encoding="utf-8",
         )
         (building / "splits" / "data.yaml").write_text(
@@ -499,10 +920,17 @@ def build(source_root: Path, output_root: Path) -> None:
             "taxonomy": "disease-centric classes aligned with m.xlsx",
             "classes": len(CLASSES),
             "images": len(transformed_manifest),
+            "disease_images": len(transformed_manifest) - len(negative_samples),
+            "negative_images": len(negative_samples),
+            "rejected_negative_images": len(rejected_negatives),
             "boxes": sum(box_counts.values()),
             "source_mappings": source_mappings,
-            "split_assignments": f"preserved from {source_root.name}",
+            "split_assignments": (
+                f"diseased samples preserved from {source_root.name}; "
+                "healthy negatives assigned with exact/source/Brain/Roboflow grouping"
+            ),
             "class_distribution": distribution,
+            "negative_distribution": negative_distribution,
         }
         (building / "build_summary.json").write_text(
             json.dumps(summary, indent=2) + "\n",
@@ -515,21 +943,53 @@ def build(source_root: Path, output_root: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build disease-centric classes from detector-v1.")
+    parser = argparse.ArgumentParser(
+        description="Build disease-centric classes plus healthy background negatives."
+    )
     parser.add_argument("--source-root", type=Path, default=SOURCE_ROOT)
+    parser.add_argument("--negative-data-root", type=Path, default=NEGATIVE_DATA_ROOT)
     parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
     rows, _ = read_csv(args.source_root / "manifest.csv")
     distribution = Counter(CLASS_MAP[row["label"]] for row in rows)
-    print(f"classes={len(distribution)}, images={len(rows)}")
+    negative_counts = Counter()
+    excluded_negatives = 0
+    brain_splits = positive_brain_splits(args.source_root)
+    for dataset_root in sorted(
+        path for path in args.negative_data_root.iterdir() if path.is_dir()
+    ):
+        manifest_path = dataset_root / "manifest.csv"
+        if not manifest_path.is_file():
+            continue
+        negative_rows, _ = read_csv(manifest_path)
+        for row in negative_rows:
+            if row.get("is_negative", "").casefold() != "true":
+                continue
+            linked_splits = brain_splits.get(row.get("brain_group_id", ""), set())
+            if linked_splits - {"train"}:
+                excluded_negatives += 1
+            else:
+                negative_counts[crop_from_dataset_name(dataset_root.name)] += 1
+    print(
+        f"classes={len(distribution)}, disease_images={len(rows)}, "
+        f"negative_images={sum(negative_counts.values())}, "
+        f"rejected_ambiguous_negatives={excluded_negatives}"
+    )
     for label in CLASSES:
         print(f"{CLASS_IDS[label]:2d} {label:28s} images={distribution[label]:5d}")
+    for crop, count in sorted(negative_counts.items()):
+        if count:
+            print(f" - healthy {crop:22s} images={count:5d}")
     if not args.apply:
         print("dry run only; pass --apply to build")
         return
-    build(args.source_root.resolve(), args.output_root.resolve())
+    build(
+        args.source_root.resolve(),
+        args.negative_data_root.resolve(),
+        args.output_root.resolve(),
+    )
     print(f"build complete: {args.output_root.resolve()}")
 
 
