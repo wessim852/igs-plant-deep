@@ -8,17 +8,24 @@ import os
 import re
 import shutil
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
+
+import imagehash
+from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "detector-v1-crop-specific"
 NEGATIVE_DATA_ROOT = ROOT / "disease-dataset"
-OUTPUT_ROOT = ROOT / "detector-v1-disease-centric-negatives"
+OUTPUT_ROOT = ROOT / "detector-v1-disease-centric-clean"
 SPLITS = ("train", "val", "test")
 NEGATIVE_LABEL = "__negative__"
 NEGATIVE_SPLIT_RATIOS = {"train": 0.80, "val": 0.10, "test": 0.10}
+PERCEPTUAL_HASH_DISTANCE = 4
+DIFFERENCE_HASH_DISTANCE = 2
+PERCEPTUAL_HASH_SEGMENTS = 5
 CLASSES = (
     "powdery_mildew",
     "early_blight",
@@ -137,8 +144,11 @@ def transform_row(row: dict[str, str]) -> dict[str, object]:
         "source_detector_class_id": source_class_id,
         "source_generic_label": row["generic_label"],
         "source_generic_class_id": row["generic_class_id"],
+        "perceptual_hash": "",
+        "difference_hash": "",
         "is_negative": False,
         "healthy_crop": "",
+        "negative_provenance": "",
     }
 
 
@@ -152,6 +162,46 @@ def cross_split_values(rows: list[dict[str, object]], field: str) -> int:
         for value in field_values(row, field):
             locations[value].add(str(row["split"]))
     return sum(len(splits) > 1 for splits in locations.values())
+
+
+def cross_split_negative_perceptual_pairs(rows: list[dict[str, object]]) -> int:
+    negatives = [
+        (
+            str(row["split"]),
+            int(str(row["perceptual_hash"]), 16),
+            int(str(row["difference_hash"]), 16),
+        )
+        for row in rows
+        if row.get("is_negative") is True
+    ]
+    # ponytail: O(n^2) is acceptable for <5k negatives; reuse the segment index if this grows.
+    return sum(
+        negatives[left][0] != negatives[right][0]
+        and (negatives[left][1] ^ negatives[right][1]).bit_count()
+        <= PERCEPTUAL_HASH_DISTANCE
+        and (negatives[left][2] ^ negatives[right][2]).bit_count()
+        <= DIFFERENCE_HASH_DISTANCE
+        for left in range(len(negatives))
+        for right in range(left)
+    )
+
+
+def cross_label_perceptual_hashes(rows: list[dict[str, object]]) -> int:
+    positive_hashes = {
+        (str(row["perceptual_hash"]), str(row["difference_hash"]))
+        for row in rows
+        if row.get("perceptual_hash") and row.get("is_negative") is not True
+    }
+    positive_index = build_perceptual_hash_index(positive_hashes)
+    return sum(
+        has_near_perceptual_hash(
+            int(str(row["perceptual_hash"]), 16),
+            int(str(row["difference_hash"]), 16),
+            positive_index,
+        )
+        for row in rows
+        if row.get("perceptual_hash") and row.get("is_negative") is True
+    )
 
 
 def roboflow_group(row: dict[str, object]) -> str:
@@ -173,8 +223,183 @@ def negative_group_keys(row: dict[str, object]) -> tuple[str, ...]:
     return tuple(sorted(keys))
 
 
+def perceptual_hash_segments(value: int) -> Iterator[tuple[int, int]]:
+    for segment in range(PERCEPTUAL_HASH_SEGMENTS):
+        shift = segment * 13
+        width = min(13, 64 - shift)
+        yield segment, (value >> shift) & ((1 << width) - 1)
+
+
+def build_perceptual_hash_index(
+    values: set[tuple[str, str]],
+) -> dict[tuple[int, int], list[tuple[int, int]]]:
+    index: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    for raw_value, raw_difference in values:
+        value = int(raw_value, 16)
+        difference = int(raw_difference, 16)
+        for segment in perceptual_hash_segments(value):
+            index[segment].append((value, difference))
+    return index
+
+
+def has_near_perceptual_hash(
+    value: int,
+    difference: int,
+    index: dict[tuple[int, int], list[tuple[int, int]]],
+) -> bool:
+    candidates = {
+        candidate
+        for segment in perceptual_hash_segments(value)
+        for candidate in index.get(segment, ())
+    }
+    return any(
+        (value ^ candidate_value).bit_count() <= PERCEPTUAL_HASH_DISTANCE
+        and (difference ^ candidate_difference).bit_count() <= DIFFERENCE_HASH_DISTANCE
+        for candidate_value, candidate_difference in candidates
+    )
+
+
+def near_perceptual_pairs(samples: list[NegativeSample]) -> Iterator[tuple[int, int]]:
+    index: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(list)
+    for sample_index, sample in enumerate(samples):
+        if not sample.row.get("perceptual_hash"):
+            continue
+        value = int(str(sample.row["perceptual_hash"]), 16)
+        difference = int(str(sample.row["difference_hash"]), 16)
+        candidates = {
+            candidate_index: (candidate_hash, candidate_difference)
+            for segment in perceptual_hash_segments(value)
+            for candidate_index, candidate_hash, candidate_difference in index[segment]
+        }
+        for candidate_index, (candidate_hash, candidate_difference) in candidates.items():
+            if (
+                (value ^ candidate_hash).bit_count() <= PERCEPTUAL_HASH_DISTANCE
+                and (difference ^ candidate_difference).bit_count() <= DIFFERENCE_HASH_DISTANCE
+            ):
+                yield sample_index, candidate_index
+        for segment in perceptual_hash_segments(value):
+            index[segment].append((sample_index, value, difference))
+
+
+def negative_components(samples: list[NegativeSample]) -> list[list[int]]:
+    parent = list(range(len(samples)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    leaders = {}
+    for index, sample in enumerate(samples):
+        for key in sample.group_keys:
+            if key in leaders:
+                union(index, leaders[key])
+            else:
+                leaders[key] = index
+    for left, right in near_perceptual_pairs(samples):
+        union(left, right)
+
+    groups: dict[int, list[int]] = defaultdict(list)
+    for index in range(len(samples)):
+        groups[find(index)].append(index)
+    return list(groups.values())
+
+
+def deduplicate_negative_samples(
+    samples: list[NegativeSample],
+) -> tuple[list[NegativeSample], list[dict[str, object]]]:
+    kept = []
+    rejected = []
+    for indices in negative_components(samples):
+        canonical_index = min(
+            indices,
+            key=lambda index: (
+                samples[index].row.get("source_dataset")
+                != "PlantVillage_for_object_detection",
+                ".rf." in str(samples[index].row.get("source_image", "")).casefold(),
+                str(samples[index].row["sample_id"]),
+            ),
+        )
+        canonical = samples[canonical_index]
+        forced_splits = {
+            samples[index].forced_split for index in indices if samples[index].forced_split
+        }
+        if len(forced_splits) > 1:
+            raise RuntimeError(
+                f"duplicate healthy images are tied to multiple splits: {sorted(forced_splits)}"
+            )
+        duplicate_sources = []
+        for index in indices:
+            if index == canonical_index:
+                continue
+            duplicate = samples[index]
+            duplicate_sources.append(
+                f"{duplicate.row.get('source_dataset', '')}:{duplicate.row.get('source_image', '')}"
+            )
+            rejected.append(
+                {
+                    "crop": duplicate.row["crop"],
+                    "image_path": (
+                        Path(str(duplicate.row.get("original_dataset", "")))
+                        / str(
+                            duplicate.row.get(
+                                "original_image_path", duplicate.image_source.name
+                            )
+                        )
+                    ).as_posix(),
+                    "sha256": duplicate.row["sha256"],
+                    "source_dataset": duplicate.row.get("source_dataset", ""),
+                    "source_image": duplicate.row.get("source_image", ""),
+                    "brain_group_id": duplicate.row.get("brain_group_id", ""),
+                    "linked_positive_splits": "",
+                    "canonical_sample_id": canonical.row["sample_id"],
+                    "reason": "perceptual duplicate of another accepted healthy sample",
+                }
+            )
+        existing_sources = str(canonical.row.get("merged_duplicate_sources", ""))
+        canonical.row["merged_duplicate_sources"] = "|".join(
+            value for value in (existing_sources, *sorted(duplicate_sources)) if value
+        )
+        kept.append(
+            NegativeSample(
+                row=canonical.row,
+                image_source=canonical.image_source,
+                group_keys=tuple(
+                    sorted({key for index in indices for key in samples[index].group_keys})
+                ),
+                forced_split=next(iter(forced_splits), canonical.forced_split),
+            )
+        )
+    return kept, rejected
+
+
 def crop_from_dataset_name(dataset_name: str) -> str:
     return dataset_name.removesuffix("-disease").casefold()
+
+
+def healthy_negative_provenance(row: dict[str, str]) -> str | None:
+    source_dataset = row.get("source_dataset", "")
+    source_class = row.get("source_class", "")
+    source_image = Path(row.get("source_image", "")).name
+    if source_dataset == "apricot_healthy":
+        return "explicit healthy-only source dataset"
+    if re.search(r"(?:^|[^a-z])healthy(?:[^a-z]|$)", source_class.casefold()):
+        return "explicit healthy source class"
+    if source_dataset == "grape_leaf" and re.search(
+        r"(?:^|[^a-z])healthy(?:[^a-z]|$)", source_image.casefold()
+    ):
+        return "explicit healthy source filename"
+    if source_dataset == "PlantVillage_for_object_detection" and re.match(
+        r"^[a-z]+he_image\b", source_image, re.IGNORECASE
+    ):
+        return "PlantVillage healthy class filename code"
+    return None
 
 
 def positive_brain_splits(source_root: Path) -> dict[str, set[str]]:
@@ -190,10 +415,12 @@ def positive_brain_splits(source_root: Path) -> dict[str, set[str]]:
 def load_negative_samples(
     data_root: Path,
     positive_hashes: set[str],
+    positive_perceptual_hashes: set[tuple[str, str]],
     brain_splits: dict[str, set[str]],
 ) -> tuple[list[NegativeSample], list[dict[str, object]]]:
     samples = []
     rejected = []
+    positive_perceptual_index = build_perceptual_hash_index(positive_perceptual_hashes)
     seen_hashes = set()
     seen_sample_ids = set()
     for dataset_root in sorted(path for path in data_root.iterdir() if path.is_dir()):
@@ -215,6 +442,45 @@ def load_negative_samples(
                 raise ValueError(f"image hash changed: {image_source}")
             if sha256 in positive_hashes:
                 raise ValueError(f"healthy negative duplicates a diseased image: {image_source}")
+            provenance = healthy_negative_provenance(source_row)
+            if provenance is None:
+                rejected.append(
+                    {
+                        "crop": crop_from_dataset_name(dataset_root.name),
+                        "image_path": image_source.relative_to(data_root).as_posix(),
+                        "sha256": sha256,
+                        "source_dataset": source_row.get("source_dataset", ""),
+                        "source_image": source_row.get("source_image", ""),
+                        "brain_group_id": source_row.get("brain_group_id", ""),
+                        "linked_positive_splits": "",
+                        "reason": (
+                            "candidate lacks explicit healthy provenance; empty or filtered "
+                            "annotations are not evidence of health"
+                        ),
+                    }
+                )
+                continue
+            with Image.open(image_source) as image:
+                perceptual_hash = str(imagehash.phash(image))
+                difference_hash = str(imagehash.dhash(image))
+            if has_near_perceptual_hash(
+                int(perceptual_hash, 16),
+                int(difference_hash, 16),
+                positive_perceptual_index,
+            ):
+                rejected.append(
+                    {
+                        "crop": crop_from_dataset_name(dataset_root.name),
+                        "image_path": image_source.relative_to(data_root).as_posix(),
+                        "sha256": sha256,
+                        "source_dataset": source_row.get("source_dataset", ""),
+                        "source_image": source_row.get("source_image", ""),
+                        "brain_group_id": source_row.get("brain_group_id", ""),
+                        "linked_positive_splits": "",
+                        "reason": "healthy candidate is perceptually near a diseased image",
+                    }
+                )
+                continue
             if sha256 in seen_hashes:
                 raise ValueError(f"duplicate healthy negative SHA-256: {image_source}")
             seen_hashes.add(sha256)
@@ -226,6 +492,8 @@ def load_negative_samples(
                         "crop": crop_from_dataset_name(dataset_root.name),
                         "image_path": image_source.relative_to(data_root).as_posix(),
                         "sha256": sha256,
+                        "source_dataset": source_row.get("source_dataset", ""),
+                        "source_image": source_row.get("source_image", ""),
                         "brain_group_id": source_row.get("brain_group_id", ""),
                         "linked_positive_splits": "|".join(sorted(linked_splits)),
                         "reason": (
@@ -276,6 +544,8 @@ def load_negative_samples(
                 "brain_group_id": source_row.get("brain_group_id", ""),
                 "sha256": sha256,
                 "source_sha256": sha256,
+                "perceptual_hash": perceptual_hash,
+                "difference_hash": difference_hash,
                 "merged_duplicate_sources": source_row.get("merged_duplicate_sources", ""),
                 "split": "",
                 "split_policy": source_row.get("split_policy", "")
@@ -286,6 +556,7 @@ def load_negative_samples(
                 "source_generic_class_id": "",
                 "is_negative": True,
                 "healthy_crop": crop,
+                "negative_provenance": provenance,
             }
             forced_split = source_row.get("split_policy")
             samples.append(
@@ -296,36 +567,18 @@ def load_negative_samples(
                     forced_split=forced_split if forced_split in SPLITS else None,
                 )
             )
-    return samples, rejected
+    samples, duplicate_rejections = deduplicate_negative_samples(samples)
+    return samples, [*rejected, *duplicate_rejections]
 
 
 def assign_negative_splits(
     samples: list[NegativeSample],
     positive_rows: list[dict[str, object]],
 ) -> tuple[dict[int, str], dict[int, str]]:
-    parent = list(range(len(samples)))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    def union(left: int, right: int) -> None:
-        left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    leaders = {}
-    for index, sample in enumerate(samples):
-        for key in sample.group_keys:
-            if key in leaders:
-                union(index, leaders[key])
-            else:
-                leaders[key] = index
-    groups: dict[int, list[int]] = defaultdict(list)
-    for index in range(len(samples)):
-        groups[find(index)].append(index)
+    groups = {min(indices): indices for indices in negative_components(samples)}
+    component_by_index = {
+        index: root for root, indices in groups.items() for index in indices
+    }
 
     positive_key_splits: dict[str, set[str]] = defaultdict(set)
     positive_brain_splits: dict[str, set[str]] = defaultdict(set)
@@ -420,9 +673,11 @@ def assign_negative_splits(
         assign(root, min(SPLITS, key=lambda split: (score(split), split)))
 
     assignments = {
-        index: group_assignments[find(index)] for index in range(len(samples))
+        index: group_assignments[component_by_index[index]] for index in range(len(samples))
     }
-    sample_group_ids = {index: group_ids[find(index)] for index in range(len(samples))}
+    sample_group_ids = {
+        index: group_ids[component_by_index[index]] for index in range(len(samples))
+    }
     return assignments, sample_group_ids
 
 
@@ -525,6 +780,8 @@ def build_leakage_audit(
         "cross_split_roboflow_augmentation_groups": sum(
             len(parts) > 1 for parts in roboflow_locations.values()
         ),
+        "cross_split_negative_perceptual_pairs": cross_split_negative_perceptual_pairs(rows),
+        "positive_negative_perceptual_conflicts": cross_label_perceptual_hashes(rows),
         "cross_split_leakage_group_ids": cross_split_values(rows, "leakage_group_id"),
         "cross_split_visual_pairs": dict(sorted(visual_leaks.items())),
         "missing_classes": {
@@ -556,11 +813,11 @@ def build_leakage_audit(
         "classes": len(CLASSES),
         "split_assignments": (
             f"diseased samples preserved from {source_name}; "
-            "healthy negatives assigned with exact/source/Brain/Roboflow grouping"
+            "healthy negatives assigned with exact/perceptual/source/Brain/Roboflow grouping"
         ),
         "duplicate_evidence": (
             "positive audit reused because images are byte-identical hard links or copies; "
-            "negative exact hashes and grouping keys audited directly"
+            "negative exact/perceptual hashes and grouping keys audited directly"
         ),
     }
 
@@ -646,13 +903,21 @@ def build(source_root: Path, negative_data_root: Path, output_root: Path) -> Non
             if len(remapped.splitlines()) != int(row["box_count"]):
                 raise ValueError(f"box count changed: {label_source}")
             label_output.write_text(remapped, encoding="utf-8")
+            with Image.open(image_source) as image:
+                transformed["perceptual_hash"] = str(imagehash.phash(image))
+                transformed["difference_hash"] = str(imagehash.dhash(image))
             transformed_manifest.append(transformed)
             transformed_by_id[row["sample_id"]] = transformed
 
         positive_hashes = {str(row["sha256"]) for row in transformed_manifest}
+        positive_perceptual_hashes = {
+            (str(row["perceptual_hash"]), str(row["difference_hash"]))
+            for row in transformed_manifest
+        }
         negative_samples, rejected_negatives = load_negative_samples(
             negative_data_root,
             positive_hashes,
+            positive_perceptual_hashes,
             positive_brain_splits(source_root),
         )
         for sample in negative_samples:
@@ -686,8 +951,11 @@ def build(source_root: Path, negative_data_root: Path, output_root: Path) -> Non
                 "crop",
                 "image_path",
                 "sha256",
+                "source_dataset",
+                "source_image",
                 "brain_group_id",
                 "linked_positive_splits",
+                "canonical_sample_id",
                 "reason",
             ],
         )
@@ -923,11 +1191,22 @@ def build(source_root: Path, negative_data_root: Path, output_root: Path) -> Non
             "disease_images": len(transformed_manifest) - len(negative_samples),
             "negative_images": len(negative_samples),
             "rejected_negative_images": len(rejected_negatives),
+            "negative_provenance": dict(
+                sorted(
+                    Counter(
+                        str(sample.row["negative_provenance"])
+                        for sample in negative_samples
+                    ).items()
+                )
+            ),
+            "rejected_negative_reasons": dict(
+                sorted(Counter(str(row["reason"]) for row in rejected_negatives).items())
+            ),
             "boxes": sum(box_counts.values()),
             "source_mappings": source_mappings,
             "split_assignments": (
                 f"diseased samples preserved from {source_root.name}; "
-                "healthy negatives assigned with exact/source/Brain/Roboflow grouping"
+                "healthy negatives assigned with exact/perceptual/source/Brain/Roboflow grouping"
             ),
             "class_distribution": distribution,
             "negative_distribution": negative_distribution,
@@ -955,7 +1234,7 @@ def main() -> None:
     rows, _ = read_csv(args.source_root / "manifest.csv")
     distribution = Counter(CLASS_MAP[row["label"]] for row in rows)
     negative_counts = Counter()
-    excluded_negatives = 0
+    rejected_reasons = Counter()
     brain_splits = positive_brain_splits(args.source_root)
     for dataset_root in sorted(
         path for path in args.negative_data_root.iterdir() if path.is_dir()
@@ -967,21 +1246,26 @@ def main() -> None:
         for row in negative_rows:
             if row.get("is_negative", "").casefold() != "true":
                 continue
+            if healthy_negative_provenance(row) is None:
+                rejected_reasons["missing explicit healthy provenance"] += 1
+                continue
             linked_splits = brain_splits.get(row.get("brain_group_id", ""), set())
             if linked_splits - {"train"}:
-                excluded_negatives += 1
+                rejected_reasons["Brain-linked to positive validation/test"] += 1
             else:
                 negative_counts[crop_from_dataset_name(dataset_root.name)] += 1
     print(
         f"classes={len(distribution)}, disease_images={len(rows)}, "
         f"negative_images={sum(negative_counts.values())}, "
-        f"rejected_ambiguous_negatives={excluded_negatives}"
+        f"rejected_ambiguous_negatives={sum(rejected_reasons.values())}"
     )
     for label in CLASSES:
         print(f"{CLASS_IDS[label]:2d} {label:28s} images={distribution[label]:5d}")
     for crop, count in sorted(negative_counts.items()):
         if count:
             print(f" - healthy {crop:22s} images={count:5d}")
+    for reason, count in sorted(rejected_reasons.items()):
+        print(f" - rejected {reason}: {count}")
     if not args.apply:
         print("dry run only; pass --apply to build")
         return

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 
 from PIL import Image
@@ -118,6 +119,7 @@ def main() -> None:
     output_images.mkdir(parents=True)
     output_labels.mkdir(parents=True)
     manifest_rows = []
+    crop_hashes = set()
     for image_path in sorted(path for path in image_dir.iterdir() if path.suffix.lower() in IMAGE_SUFFIXES):
         label_path = label_dir / f"{image_path.stem}.txt"
         if not label_path.is_file():
@@ -145,7 +147,14 @@ def main() -> None:
                     continue
                 crop_index = len(windows)
                 crop_name = f"{image_path.stem}__object_{crop_index:02}.jpg"
-                image.crop(window).save(output_images / crop_name, quality=90)
+                crop_path = output_images / crop_name
+                image.crop(window).save(crop_path, quality=90)
+                with crop_path.open("rb") as file:
+                    crop_hash = hashlib.file_digest(file, "sha256").digest()
+                if crop_hash in crop_hashes:
+                    crop_path.unlink()
+                    continue
+                crop_hashes.add(crop_hash)
                 (output_labels / f"{Path(crop_name).stem}.txt").write_text(
                     "".join(
                         f"{class_id} {x:.6f} {y:.6f} {width:.6f} {height:.6f}\n"
@@ -156,8 +165,8 @@ def main() -> None:
                 manifest_rows.append(
                     {
                         "crop_path": f"images/train/{crop_name}",
-                        "source_image": str(image_path.resolve()),
-                        "source_label": str(label_path.resolve()),
+                        "source_image": image_path.relative_to(args.splits.parent).as_posix(),
+                        "source_label": label_path.relative_to(args.splits.parent).as_posix(),
                         "focus_class_id": focus_box[0],
                         "source_box_area": f"{focus_box[3] * focus_box[4]:.8f}",
                         "crop_left": window[0],
