@@ -17,7 +17,7 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DetectorV1EvaluationTests(unittest.TestCase):
-    def test_crop_specific_oversampled_test_defaults(self) -> None:
+    def test_disease_centric_coverage_hard_test_defaults(self) -> None:
         with patch.object(sys, "argv", [str(SCRIPT)]):
             args = MODULE.parse_args()
 
@@ -26,11 +26,18 @@ class DetectorV1EvaluationTests(unittest.TestCase):
         self.assertEqual(
             args.checkpoint,
             MODULE.ROOT
-            / "detector-v1-crop-specific"
+            / "detector-v1-disease-centric-clean"
             / "runs"
-            / "yolo11s_640_oversampled"
+            / "yolo11s_640_coverage_hard_from_pretrained"
             / "weights"
             / "best.pt",
+        )
+        self.assertEqual(
+            args.data,
+            MODULE.ROOT
+            / "detector-v1-disease-centric-clean"
+            / "object-centric"
+            / "data.yaml",
         )
 
     def test_fixed_confidence_metrics_are_interpolated_from_curves(self) -> None:

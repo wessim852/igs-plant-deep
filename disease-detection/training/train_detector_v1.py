@@ -4,14 +4,13 @@ import argparse
 import csv
 import math
 import os
-from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
 import albumentations as A
 import torch
 from PIL import Image
-from torch.utils.data import Sampler, WeightedRandomSampler
+from torch.utils.data import Sampler
 from ultralytics import YOLO
 from ultralytics.data import utils as data_utils
 from ultralytics.data.build import InfiniteDataLoader, seed_worker
@@ -20,30 +19,14 @@ from ultralytics.utils.torch_utils import torch_distributed_zero_first
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
-DEFAULT_PROJECT = ROOT / "detector-v1-crop-specific" / "runs"
-IRFS_REPEAT_THRESHOLD = 0.05
-MAX_IRFS_REPEAT_FACTOR = 3.0
-DEFAULT_NEGATIVE_FRACTION = 0.20
-DEFAULT_COVERAGE_HARD_NEGATIVE_FRACTION = 0.10
+DATASET_ROOT = ROOT / "detector-v1-disease-centric-clean"
+DEFAULT_DATA = DATASET_ROOT / "object-centric" / "data.yaml"
+DEFAULT_PROJECT = DATASET_ROOT / "runs"
+DEFAULT_HARDNESS_MANIFEST = DATASET_ROOT / "splits" / "manifests" / "hardness.csv"
+DEFAULT_NEGATIVE_FRACTION = 0.10
 DEFAULT_HARD_POSITIVE_FRACTION = 0.10
 DEFAULT_OBJECT_CROP_FRACTION = 0.20
 DEFAULT_MAX_HARD_WEIGHT = 2.0
-MINORITY_WEIGHTS = {
-    4: 2.0,  # olive_leaf_spot
-    7: 3.0,  # pepper_powdery_mildew
-    8: 4.0,  # pepper_phytophthora_blight
-    11: 3.0,  # wheat_leaf_rust
-    12: 3.0,  # wheat_stem_rust
-    13: 1.5,  # wheat_stripe_rust
-    14: 2.0,  # wheat_septoria_leaf_blotch
-    15: 2.0,  # wheat_powdery_mildew
-    16: 1.5,  # wheat_fusarium_head_blight
-    17: 1.5,  # fig_leaf_spot
-    18: 1.5,  # fig_rust
-    20: 2.0,  # grape_powdery_mildew
-    22: 1.5,  # citrus_leaf_spot
-}
 
 
 def check_image_read_only(image_path: str) -> tuple[str, tuple[int, int]]:
@@ -52,91 +35,10 @@ def check_image_read_only(image_path: str) -> tuple[str, tuple[int, int]]:
     image.verify()
     width, height = data_utils.exif_size(image)
     assert height > 9 and width > 9, f"image size {(height, width)} <10 pixels"
-    assert image.format and image.format.lower() in data_utils.IMG_FORMATS, f"invalid image format {image.format}"
+    assert image.format and image.format.lower() in data_utils.IMG_FORMATS, (
+        f"invalid image format {image.format}"
+    )
     return "", (height, width)
-
-
-def image_sampling_weights(
-    labels: list[dict], class_weights: dict[int, float] = MINORITY_WEIGHTS
-) -> list[float]:
-    """Give each image the largest weight assigned to any class it contains."""
-    return [
-        max((class_weights.get(int(class_id), 1.0) for class_id in label["cls"].reshape(-1)), default=1.0)
-        for label in labels
-    ]
-
-
-def irfs_class_repeat_factors(
-    labels: list[dict],
-    threshold: float = IRFS_REPEAT_THRESHOLD,
-    max_repeat_factor: float = MAX_IRFS_REPEAT_FACTOR,
-) -> dict[int, float]:
-    """Calculate IRFS factors from the geometric mean of image and box frequencies."""
-    if threshold <= 0:
-        raise ValueError("IRFS threshold must be positive")
-    if max_repeat_factor < 1:
-        raise ValueError("IRFS maximum repeat factor must be at least 1")
-    if not labels:
-        return {}
-
-    image_counts: Counter[int] = Counter()
-    box_counts: Counter[int] = Counter()
-    for label in labels:
-        class_ids = [int(class_id) for class_id in label["cls"].reshape(-1)]
-        image_counts.update(set(class_ids))
-        box_counts.update(class_ids)
-
-    total_boxes = sum(box_counts.values())
-    if not total_boxes:
-        return {}
-
-    return {
-        class_id: min(
-            max(
-                1.0,
-                math.sqrt(
-                    threshold
-                    / math.sqrt((image_counts[class_id] / len(labels)) * (box_count / total_boxes))
-                ),
-            ),
-            max_repeat_factor,
-        )
-        for class_id, box_count in box_counts.items()
-    }
-
-
-def cap_negative_sampling_weights(
-    labels: list[dict],
-    sampling_weights: list[float],
-    max_negative_fraction: float,
-) -> list[float]:
-    """Scale empty-label images so their expected sampler share stays below the cap."""
-    if len(labels) != len(sampling_weights):
-        raise ValueError("labels and sampling weights must have the same length")
-    if not 0 < max_negative_fraction < 1:
-        raise ValueError("negative fraction must be between 0 and 1")
-
-    negative_mask = [len(label["cls"].reshape(-1)) == 0 for label in labels]
-    negative_weight = sum(
-        weight for weight, is_negative in zip(sampling_weights, negative_mask) if is_negative
-    )
-    positive_weight = sum(sampling_weights) - negative_weight
-    if not negative_weight:
-        return list(sampling_weights)
-    if not positive_weight:
-        raise ValueError("cannot cap negatives when the training split has no positive images")
-    if negative_weight / (positive_weight + negative_weight) <= max_negative_fraction:
-        return list(sampling_weights)
-
-    scale = (
-        max_negative_fraction
-        * positive_weight
-        / ((1 - max_negative_fraction) * negative_weight)
-    )
-    return [
-        weight * scale if is_negative else weight
-        for weight, is_negative in zip(sampling_weights, negative_mask)
-    ]
 
 
 def hardness_sampling_weights(
@@ -144,7 +46,7 @@ def hardness_sampling_weights(
     manifest_path: Path | None,
     max_weight: float = DEFAULT_MAX_HARD_WEIGHT,
 ) -> list[float]:
-    """Load optional non-negative hardness scores keyed by image path or sample ID."""
+    """Load non-negative hardness scores keyed by image path or sample ID."""
     if max_weight < 1:
         raise ValueError("maximum hard weight must be at least 1")
     if manifest_path is None:
@@ -286,101 +188,12 @@ class CoveragePreservingHardSampler(Sampler[int]):
         return iter(indices[position] for position in order)
 
 
-class WeightedSamplingTrainer(DetectionTrainer):
-    """Use weighted replacement sampling for the training loader only."""
-
-    def sampling_weights(self, labels: list[dict]) -> list[float]:
-        raise NotImplementedError
-
-    def samples_per_epoch(self, sampling_weights: list[float]) -> int:
-        return len(sampling_weights)
-
-    def build_sampler(self, dataset: object) -> Sampler[int]:
-        sampling_weights = self.sampling_weights(dataset.labels)
-        return WeightedRandomSampler(
-            sampling_weights,
-            num_samples=self.samples_per_epoch(sampling_weights),
-            replacement=True,
-            generator=torch.Generator().manual_seed(self.args.seed),
-        )
-
-    def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
-        if mode != "train":
-            return super().get_dataloader(dataset_path, batch_size, rank, mode)
-        if rank != -1:
-            raise RuntimeError("Weighted sampling currently supports single-GPU training only")
-
-        with torch_distributed_zero_first(rank):
-            dataset = self.build_dataset(dataset_path, mode, batch_size)
-
-        batch_size = min(batch_size, len(dataset))
-        sampler = self.build_sampler(dataset)
-        num_samples = len(sampler)
-        batches = math.ceil(num_samples / batch_size)
-        workers = min(os.cpu_count() or 1, self.args.workers, 0 if batches <= 1 else batches)
-        loader_generator = torch.Generator().manual_seed(6148914691236517205)
-        return InfiniteDataLoader(
-            dataset=dataset,
-            batch_size=batch_size,
-            sampler=sampler,
-            num_workers=workers,
-            prefetch_factor=4 if workers else None,
-            pin_memory=self.device.type == "cuda",
-            collate_fn=getattr(dataset, "collate_fn", None),
-            worker_init_fn=seed_worker,
-            generator=loader_generator,
-            drop_last=bool(self.args.compile) and num_samples % batch_size != 0,
-        )
-
-
-class MinorityWeightedTrainer(WeightedSamplingTrainer):
-    """Sample using the retained hand-written minority-class weights."""
-
-    def sampling_weights(self, labels: list[dict]) -> list[float]:
-        return image_sampling_weights(labels)
-
-
-class IRFSTrainer(WeightedSamplingTrainer):
-    """Repeat images using combined image-level and instance-level class rarity."""
-
-    def sampling_weights(self, labels: list[dict]) -> list[float]:
-        return image_sampling_weights(labels, irfs_class_repeat_factors(labels))
-
-    def samples_per_epoch(self, sampling_weights: list[float]) -> int:
-        return math.ceil(sum(sampling_weights))
-
-
-class NegativeAwareIRFSTrainer(IRFSTrainer):
-    """Apply IRFS to diseased images while capping background-only sampling."""
-
-    max_negative_fraction = DEFAULT_NEGATIVE_FRACTION
-
-    def sampling_weights(self, labels: list[dict]) -> list[float]:
-        weights = super().sampling_weights(labels)
-        capped = cap_negative_sampling_weights(
-            labels,
-            weights,
-            self.max_negative_fraction,
-        )
-        negative_mask = [len(label["cls"].reshape(-1)) == 0 for label in labels]
-        negative_weight = sum(
-            weight for weight, is_negative in zip(capped, negative_mask) if is_negative
-        )
-        print(
-            "negative-aware sampler: "
-            f"images={len(labels)}, negatives={sum(negative_mask)}, "
-            f"expected_fraction={negative_weight / sum(capped):.3f}, "
-            f"samples_per_epoch={math.ceil(sum(capped))}"
-        )
-        return capped
-
-
-class CoveragePreservingHardTrainer(WeightedSamplingTrainer):
-    """Keep full-positive coverage while adding object crops and verified negatives."""
+class CoveragePreservingHardTrainer(DetectionTrainer):
+    """Train with full-positive coverage plus hard, object-crop, and negative samples."""
 
     hard_positive_fraction = DEFAULT_HARD_POSITIVE_FRACTION
     object_crop_fraction = DEFAULT_OBJECT_CROP_FRACTION
-    max_negative_fraction = DEFAULT_COVERAGE_HARD_NEGATIVE_FRACTION
+    negative_fraction = DEFAULT_NEGATIVE_FRACTION
     max_hard_weight = DEFAULT_MAX_HARD_WEIGHT
     hardness_manifest: Path | None = None
 
@@ -396,7 +209,7 @@ class CoveragePreservingHardTrainer(WeightedSamplingTrainer):
             weights,
             self.hard_positive_fraction,
             self.object_crop_fraction,
-            self.max_negative_fraction,
+            self.negative_fraction,
             self.args.seed,
         )
         print(
@@ -409,117 +222,108 @@ class CoveragePreservingHardTrainer(WeightedSamplingTrainer):
         )
         return sampler
 
+    def get_dataloader(
+        self,
+        dataset_path: str,
+        batch_size: int = 16,
+        rank: int = 0,
+        mode: str = "train",
+    ) -> InfiniteDataLoader:
+        if mode != "train":
+            return super().get_dataloader(dataset_path, batch_size, rank, mode)
+        if rank != -1:
+            raise RuntimeError("Coverage-hard sampling currently supports single-GPU training only")
+
+        with torch_distributed_zero_first(rank):
+            dataset = self.build_dataset(dataset_path, mode, batch_size)
+
+        batch_size = min(batch_size, len(dataset))
+        sampler = self.build_sampler(dataset)
+        batches = math.ceil(len(sampler) / batch_size)
+        workers = min(os.cpu_count() or 1, self.args.workers, 0 if batches <= 1 else batches)
+        return InfiniteDataLoader(
+            dataset=dataset,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=workers,
+            prefetch_factor=4 if workers else None,
+            pin_memory=self.device.type == "cuda",
+            collate_fn=getattr(dataset, "collate_fn", None),
+            worker_init_fn=seed_worker,
+            generator=torch.Generator().manual_seed(6148914691236517205),
+            drop_last=bool(self.args.compile) and len(sampler) % batch_size != 0,
+        )
+
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train a YOLO disease detector.")
-    parser.add_argument(
-        "--experiment",
-        choices=("baseline", "oversampled", "instance_aware", "negative_aware", "coverage_hard"),
-        required=True,
+    parser = argparse.ArgumentParser(
+        description="Train the retained YOLO11s disease-centric coverage-hard model."
     )
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--model", default="yolo11s.pt")
-    parser.add_argument("--weights", help="checkpoint used to initialize a custom model YAML")
     parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
-    parser.add_argument("--name")
+    parser.add_argument("--name", default="yolo11s_640_coverage_hard_from_pretrained")
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--imgsz", type=int, default=1280)
+    parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--batch", type=int, default=-1)
     parser.add_argument("--device", default="0")
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--negative-fraction",
-        type=float,
-        help="maximum expected empty-label share (defaults: negative_aware=0.20, coverage_hard=0.10)",
-    )
+    parser.add_argument("--negative-fraction", type=float, default=DEFAULT_NEGATIVE_FRACTION)
     parser.add_argument(
         "--hard-positive-fraction",
         type=float,
         default=DEFAULT_HARD_POSITIVE_FRACTION,
-        help="target hard full-positive replay share for coverage_hard",
     )
     parser.add_argument(
         "--object-crop-fraction",
         type=float,
         default=DEFAULT_OBJECT_CROP_FRACTION,
-        help="target object-crop share for coverage_hard",
     )
-    parser.add_argument(
-        "--hardness-manifest",
-        type=Path,
-        help="coverage_hard CSV with image_path or sample_id, plus a non-negative hardness column",
-    )
+    parser.add_argument("--hardness-manifest", type=Path, default=DEFAULT_HARDNESS_MANIFEST)
     parser.add_argument("--max-hard-weight", type=float, default=DEFAULT_MAX_HARD_WEIGHT)
     parser.add_argument("--resume", type=Path, metavar="LAST_PT")
     return parser.parse_args()
 
 
-def load_training_model(model: str, weights: str | None, resume: Path | None) -> YOLO:
-    """Load a checkpoint, or initialize a custom architecture from compatible weights."""
-    if resume:
-        if weights:
-            raise ValueError("--weights cannot be combined with --resume")
-        return YOLO(str(resume.resolve()))
-    if weights and Path(model).suffix.lower() not in {".yaml", ".yml"}:
-        raise ValueError("--weights requires a YAML model architecture")
-    detector = YOLO(model)
-    if weights:
-        detector.load(weights)
-    return detector
+def load_training_model(model: str, resume: Path | None) -> YOLO:
+    return YOLO(str(resume.resolve()) if resume else model)
 
 
 def main() -> None:
     args = parse_args()
-    if not args.data.is_file():
-        raise FileNotFoundError(f"dataset config not found: {args.data}")
+    for path, description in (
+        (args.data, "dataset config"),
+        (args.hardness_manifest, "hardness manifest"),
+    ):
+        if not path.is_file():
+            raise FileNotFoundError(f"{description} not found: {path}")
     if args.resume and not args.resume.is_file():
         raise FileNotFoundError(f"resume checkpoint not found: {args.resume}")
-    negative_fraction = args.negative_fraction
-    if negative_fraction is None:
-        negative_fraction = (
-            DEFAULT_COVERAGE_HARD_NEGATIVE_FRACTION
-            if args.experiment == "coverage_hard"
-            else DEFAULT_NEGATIVE_FRACTION
-        )
-    if args.experiment == "coverage_hard":
-        if not 0 <= negative_fraction < 1:
-            raise ValueError("--negative-fraction must be between 0 and 1")
-        if not 0 <= args.hard_positive_fraction < 1:
-            raise ValueError("--hard-positive-fraction must be between 0 and 1")
-        if not 0 <= args.object_crop_fraction < 1:
-            raise ValueError("--object-crop-fraction must be between 0 and 1")
-        if args.hard_positive_fraction + args.object_crop_fraction + negative_fraction >= 1:
-            raise ValueError("supplemental sampling fractions must sum to less than 1")
-        if args.max_hard_weight < 1:
-            raise ValueError("--max-hard-weight must be at least 1")
-        if args.hardness_manifest is None:
-            raise ValueError("--hardness-manifest is required for coverage_hard")
-        if not args.hardness_manifest.is_file():
-            raise FileNotFoundError(f"hardness manifest not found: {args.hardness_manifest}")
-    elif not 0 < negative_fraction < 1:
-        raise ValueError("--negative-fraction must be between 0 and 1")
+    for value, name in (
+        (args.negative_fraction, "negative"),
+        (args.hard_positive_fraction, "hard-positive"),
+        (args.object_crop_fraction, "object-crop"),
+    ):
+        if not 0 <= value < 1:
+            raise ValueError(f"--{name}-fraction must be between 0 and 1")
+    if sum(
+        (args.negative_fraction, args.hard_positive_fraction, args.object_crop_fraction)
+    ) >= 1:
+        raise ValueError("supplemental sampling fractions must sum to less than 1")
+    if args.max_hard_weight < 1:
+        raise ValueError("--max-hard-weight must be at least 1")
 
-    # The split files are hardlinks to canonical images, so never let the scanner rewrite malformed JPEGs in place.
     data_utils.check_image = check_image_read_only
-    name = args.name or f"{Path(args.model).stem}_{args.imgsz}_{args.experiment}"
-    model = load_training_model(args.model, args.weights, args.resume)
-    trainers = {
-        "baseline": None,
-        "oversampled": MinorityWeightedTrainer,
-        "instance_aware": IRFSTrainer,
-        "negative_aware": NegativeAwareIRFSTrainer,
-        "coverage_hard": CoveragePreservingHardTrainer,
-    }
-    NegativeAwareIRFSTrainer.max_negative_fraction = negative_fraction
-    CoveragePreservingHardTrainer.max_negative_fraction = negative_fraction
+    CoveragePreservingHardTrainer.negative_fraction = args.negative_fraction
     CoveragePreservingHardTrainer.hard_positive_fraction = args.hard_positive_fraction
     CoveragePreservingHardTrainer.object_crop_fraction = args.object_crop_fraction
     CoveragePreservingHardTrainer.hardness_manifest = args.hardness_manifest
     CoveragePreservingHardTrainer.max_hard_weight = args.max_hard_weight
+    model = load_training_model(args.model, args.resume)
     model.train(
-        trainer=trainers[args.experiment],
+        trainer=CoveragePreservingHardTrainer,
         data=str(args.data.resolve()),
         epochs=args.epochs,
         imgsz=args.imgsz,
@@ -535,7 +339,7 @@ def main() -> None:
         plots=True,
         save=True,
         project=str(args.project.resolve()),
-        name=name,
+        name=args.name,
         exist_ok=bool(args.resume),
         resume=bool(args.resume),
         hsv_h=0.01,

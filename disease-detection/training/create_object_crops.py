@@ -10,8 +10,8 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SPLITS = ROOT / "detector-v1-crop-specific" / "splits"
-DEFAULT_OUTPUT = ROOT / "detector-v1-crop-specific" / "object-centric"
+DEFAULT_SPLITS = ROOT / "detector-v1-disease-centric-clean" / "splits"
+DEFAULT_OUTPUT = ROOT / "detector-v1-disease-centric-clean" / "object-centric"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 

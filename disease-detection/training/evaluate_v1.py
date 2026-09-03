@@ -19,16 +19,16 @@ from ultralytics import YOLO
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
+DATASET_ROOT = ROOT / "detector-v1-disease-centric-clean"
+DEFAULT_DATA = DATASET_ROOT / "object-centric" / "data.yaml"
 DEFAULT_CHECKPOINT = (
-    ROOT
-    / "detector-v1-crop-specific"
+    DATASET_ROOT
     / "runs"
-    / "yolo11s_640_oversampled"
+    / "yolo11s_640_coverage_hard_from_pretrained"
     / "weights"
     / "best.pt"
 )
-DEFAULT_OUTPUT = ROOT / "detector-v1-evaluation"
+DEFAULT_OUTPUT = DATASET_ROOT / "detector-v1-evaluation"
 
 
 def scalar(value: object) -> float:
@@ -367,7 +367,7 @@ def run_sahi(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate V1 with NMS and SAHI.")
+    parser = argparse.ArgumentParser(description="Evaluate the retained disease-centric detector.")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
