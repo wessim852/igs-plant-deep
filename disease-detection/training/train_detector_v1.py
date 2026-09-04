@@ -7,7 +7,6 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-import albumentations as A
 import torch
 from PIL import Image
 from torch.utils.data import Sampler
@@ -292,6 +291,8 @@ def load_training_model(model: str, resume: Path | None) -> YOLO:
 
 
 def main() -> None:
+    import albumentations as A
+
     args = parse_args()
     for path, description in (
         (args.data, "dataset config"),
