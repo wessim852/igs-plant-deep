@@ -19,16 +19,16 @@ from ultralytics import YOLO
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "detector-v1-crop-specific" / "splits" / "data.yaml"
+DATASET_ROOT = ROOT / "detector-v1-disease-centric-clean"
+DEFAULT_DATA = DATASET_ROOT / "object-centric" / "data.yaml"
 DEFAULT_CHECKPOINT = (
-    ROOT
-    / "detector-v1-crop-specific"
+    DATASET_ROOT
     / "runs"
-    / "yolo11s_640_oversampled"
+    / "yolo11s_640_coverage_hard_from_pretrained"
     / "weights"
     / "best.pt"
 )
-DEFAULT_OUTPUT = ROOT / "detector-v1-evaluation"
+DEFAULT_OUTPUT = DATASET_ROOT / "detector-v1-evaluation"
 
 
 def scalar(value: object) -> float:
@@ -102,6 +102,126 @@ def write_standard_metrics(metrics: object, names: list[str], output_dir: Path) 
                 for label, row in zip(labels, matrix.tolist())
             )
     return results
+
+
+def parse_float_list(value: str) -> list[float]:
+    values = [float(item) for item in value.split(",")]
+    if not values or any(not 0.0 <= item <= 1.0 for item in values):
+        raise argparse.ArgumentTypeError("expected comma-separated values between 0 and 1")
+    return values
+
+
+def parse_int_list(value: str) -> list[int]:
+    values = [int(item) for item in value.split(",")]
+    if not values or any(item <= 0 for item in values):
+        raise argparse.ArgumentTypeError("expected comma-separated positive integers")
+    return values
+
+
+def metrics_at_confidence(metrics: object, confidence: float) -> tuple[dict[str, float], list[dict[str, object]]]:
+    box = metrics.box
+    class_ids = np.asarray(box.ap_class_index, dtype=int)
+    precision = np.array(
+        [np.interp(confidence, box.px, curve) for curve in box.p_curve]
+    )
+    recall = np.array(
+        [np.interp(confidence, box.px, curve) for curve in box.r_curve]
+    )
+    f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-16)
+    aggregate = {
+        "precision": float(precision.mean()),
+        "recall": float(recall.mean()),
+        "f1": float(f1.mean()),
+        "map50": float(box.map50),
+        "map50_95": float(box.map),
+    }
+    per_class = [
+        {
+            "class_id": int(class_id),
+            "precision": float(precision[index]),
+            "recall": float(recall[index]),
+            "f1": float(f1[index]),
+            "map50": float(box.ap50[index]),
+            "map50_95": float(box.ap[index]),
+        }
+        for index, class_id in enumerate(class_ids)
+    ]
+    return aggregate, per_class
+
+
+def run_standard_sweep(
+    model: YOLO,
+    args: argparse.Namespace,
+    names: list[str],
+    output_root: Path,
+) -> None:
+    sweep_root = output_root / "confidence_nms_resolution_sweep"
+    sweep_root.mkdir(parents=True, exist_ok=True)
+    aggregate_rows = []
+    class_rows = []
+    for imgsz in args.sweep_imgsz:
+        for nms_iou in args.sweep_nms_iou:
+            run_name = f"imgsz{imgsz}_nms{nms_iou:g}".replace(".", "p")
+            metrics = model.val(
+                data=str(args.data.resolve()),
+                split=args.split,
+                imgsz=imgsz,
+                batch=args.batch,
+                device=args.device,
+                workers=args.workers,
+                conf=0.001,
+                iou=nms_iou,
+                max_det=args.max_det,
+                nms=True,
+                agnostic_nms=False,
+                plots=False,
+                save_json=False,
+                augment=False,
+                project=str(sweep_root),
+                name=run_name,
+                exist_ok=True,
+                verbose=False,
+            )
+            for confidence in args.sweep_confidence:
+                aggregate, per_class = metrics_at_confidence(metrics, confidence)
+                settings = {
+                    "imgsz": imgsz,
+                    "nms_iou": nms_iou,
+                    "confidence": confidence,
+                }
+                aggregate_rows.append({**settings, **aggregate})
+                class_rows.extend(
+                    {
+                        **settings,
+                        "class_id": row["class_id"],
+                        "class_name": names[row["class_id"]],
+                        **{key: value for key, value in row.items() if key != "class_id"},
+                    }
+                    for row in per_class
+                )
+
+    with (sweep_root / "sweep_results.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(aggregate_rows[0]))
+        writer.writeheader()
+        writer.writerows(aggregate_rows)
+    with (sweep_root / "per_class_sweep.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(class_rows[0]))
+        writer.writeheader()
+        writer.writerows(class_rows)
+
+    best_recall = max(aggregate_rows, key=lambda row: (row["recall"], row["precision"]))
+    best_f1 = max(aggregate_rows, key=lambda row: row["f1"])
+    best_map50 = max(aggregate_rows, key=lambda row: row["map50"])
+    (sweep_root / "best_settings.json").write_text(
+        json.dumps(
+            {"best_recall": best_recall, "best_f1": best_f1, "best_map50": best_map50},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"Sweep results: {sweep_root / 'sweep_results.csv'}")
+    print(json.dumps({"best_recall": best_recall, "best_f1": best_f1}, indent=2))
 
 
 def yolo_to_coco(
@@ -247,7 +367,7 @@ def run_sahi(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate V1 with NMS and SAHI.")
+    parser = argparse.ArgumentParser(description="Evaluate the retained disease-centric detector.")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -257,6 +377,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--nms-iou", type=float, default=0.7)
+    parser.add_argument("--max-det", type=int, default=300)
+    parser.add_argument("--sweep", action="store_true")
+    parser.add_argument(
+        "--sweep-confidence",
+        type=parse_float_list,
+        default=[0.05, 0.075, 0.10, 0.15, 0.20],
+    )
+    parser.add_argument(
+        "--sweep-nms-iou",
+        type=parse_float_list,
+        default=[0.70, 0.80, 0.85, 0.90],
+    )
+    parser.add_argument(
+        "--sweep-imgsz",
+        type=parse_int_list,
+        default=[640, 960],
+    )
     parser.add_argument("--sahi-nms-iou", type=float, default=0.5)
     parser.add_argument("--sahi-confidence", type=float, default=0.001)
     parser.add_argument("--slice-size", type=int, default=1024)
@@ -277,6 +414,9 @@ def main() -> None:
     output_root.mkdir(parents=True, exist_ok=True)
 
     model = YOLO(str(args.checkpoint.resolve()))
+    if args.sweep:
+        run_standard_sweep(model, args, names, output_root)
+        return
     standard = model.val(
         data=str(args.data.resolve()),
         split=args.split,
@@ -286,6 +426,7 @@ def main() -> None:
         workers=args.workers,
         conf=0.001,
         iou=args.nms_iou,
+        max_det=args.max_det,
         nms=True,
         agnostic_nms=False,
         plots=True,
