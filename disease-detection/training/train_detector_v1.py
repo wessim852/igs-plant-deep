@@ -291,9 +291,9 @@ def load_training_model(model: str, resume: Path | None) -> YOLO:
 
 
 def main() -> None:
+    args = parse_args()
     import albumentations as A
 
-    args = parse_args()
     for path, description in (
         (args.data, "dataset config"),
         (args.hardness_manifest, "hardness manifest"),
